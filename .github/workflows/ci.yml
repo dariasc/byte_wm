@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            cc: gcc
+            cxx: g++
+          - name: clang
+            cc: clang
+            cxx: clang++
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBYTE_WM_BUILD_TESTS=ON \
+            -DBYTE_WM_RUN_AVX512_TEST=OFF \
+            -DBYTE_WM_BUILD_GBENCH=OFF
+
+      - name: Build
+        run: cmake --build build -j$(nproc)
+
+      - name: Test (SSE4 + AVX2; AVX-512 compile-checked)
+        run: ctest --test-dir build --output-on-failure

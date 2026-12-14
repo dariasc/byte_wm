@@ -1,0 +1,28 @@
+# Build directories
+build/
+build_*/
+cmake-build-*/
+out/
+
+# Compiled binaries and object files
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.exe
+
+# Local benchmark output dumps
+avx2run
+avx512run
+bench_results*.json
+
+# Editors & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+compile_commands.json

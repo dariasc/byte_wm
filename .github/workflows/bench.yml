@@ -1,0 +1,194 @@
+name: Performance Regression
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'include/**'
+      - 'bench/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/bench.yml'
+  workflow_dispatch:
+    inputs:
+      simd_backends:
+        description: 'Space-separated SIMD backends to benchmark (avx512 avx2 sse4)'
+        required: false
+        default: 'avx512 avx2 sse4'
+      benchmark_filter:
+        description: 'Google Benchmark regex filter (default includes sweep_bsize)'
+        required: false
+        default: '.*'
+      cold_n:
+        description: 'Element count for out-of-cache (Cold) regime'
+        required: false
+        default: '50000000'
+      repetitions:
+        description: 'Number of Google Benchmark repetitions'
+        required: false
+        default: '3'
+      min_time:
+        description: 'Minimum time per benchmark repetition (e.g. 0.1s)'
+        required: false
+        default: '0.1s'
+
+concurrency:
+  group: azure-bench-vm
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      SIMD_BACKENDS: ${{ inputs.simd_backends || 'avx512 avx2 sse4' }}
+      BENCHMARK_FILTER: ${{ inputs.benchmark_filter || '.*' }}
+      COLD_N: ${{ inputs.cold_n || '50000000' }}
+      REPETITIONS: ${{ inputs.repetitions || '3' }}
+      MIN_TIME: ${{ inputs.min_time || '0.1s' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Start Azure VM
+        run: |
+          az vm start \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.AZURE_VM_NAME }}"
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Wait for VM on Tailscale
+        run: |
+          for i in $(seq 1 30); do
+            if tailscale ping --timeout=5s --c=1 --until-direct=false "${{ vars.TAILSCALE_VM_HOST }}"; then
+              echo "VM is reachable on Tailscale."
+              exit 0
+            fi
+            echo "Waiting for ${{ vars.TAILSCALE_VM_HOST }} ($i/30)..."
+            sleep 5
+          done
+          echo "Timed out waiting for VM on Tailscale."
+          exit 1
+
+      - name: Sync repository to VM
+        run: |
+          rsync -az --delete \
+            --rsync-path="mkdir -p ~/byte_wm_ci/src && rsync" \
+            -e "ssh -o StrictHostKeyChecking=accept-new" \
+            --exclude '.git' \
+            --exclude 'build*' \
+            ./ "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}:~/byte_wm_ci/src/"
+
+      - name: Build, test, and benchmark on VM
+        run: |
+          ssh -o StrictHostKeyChecking=accept-new \
+            "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}" \
+            "SIMD_BACKENDS=$(printf '%q' "$SIMD_BACKENDS") \
+             BENCHMARK_FILTER=$(printf '%q' "$BENCHMARK_FILTER") \
+             COLD_N=$(printf '%q' "$COLD_N") \
+             REPETITIONS=$(printf '%q' "$REPETITIONS") \
+             MIN_TIME=$(printf '%q' "$MIN_TIME") \
+             bash -s" << 'EOF'
+          set -euo pipefail
+
+          SRC_DIR="$HOME/byte_wm_ci/src"
+          BUILD_DIR="$HOME/byte_wm_ci/build"
+          OUT_DIR="$HOME/byte_wm_ci/out"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          # Capture environment metadata for reproducibility
+          {
+            echo "=== Date ==="; date -u
+            echo "=== Kernel ==="; uname -a
+            echo "=== Compiler ==="; g++ --version | head -n 1
+            echo "=== CPU ==="; lscpu
+            echo "=== THP ==="; cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+          } > "$OUT_DIR/env.txt"
+
+          cmake -B "$BUILD_DIR" -S "$SRC_DIR" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBYTE_WM_BUILD_TESTS=ON \
+            -DBYTE_WM_RUN_AVX512_TEST=ON \
+            -DBYTE_WM_BUILD_GBENCH=ON
+
+          cmake --build "$BUILD_DIR" -j"$(nproc)"
+          ctest --test-dir "$BUILD_DIR" --output-on-failure
+
+          # Pin to a single non-0 physical core and disable ASLR to reduce run-to-run variance
+          PIN_CORE="${PIN_CORE:-1}"
+          for backend in $SIMD_BACKENDS; do
+            BIN="$BUILD_DIR/gbench_byte_wm_${backend}"
+            echo "Running $BIN (COLD_N=$COLD_N, reps=$REPETITIONS, min_time=$MIN_TIME, filter=$BENCHMARK_FILTER)..."
+            BYTE_WM_COLD_N="$COLD_N" \
+              taskset -c "$PIN_CORE" \
+              setarch "$(uname -m)" -R \
+              "$BIN" \
+                --benchmark_filter="$BENCHMARK_FILTER" \
+                --benchmark_min_time="$MIN_TIME" \
+                --benchmark_repetitions="$REPETITIONS" \
+                --benchmark_report_aggregates_only=true \
+                --benchmark_format=json \
+                --benchmark_out="$OUT_DIR/gbench_${backend}.json"
+          done
+          EOF
+
+      - name: Fetch benchmark results from VM
+        run: |
+          mkdir -p bench_out
+          rsync -az \
+            -e "ssh -o StrictHostKeyChecking=accept-new" \
+            "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}:~/byte_wm_ci/out/" \
+            ./bench_out/
+
+      - name: Deallocate Azure VM
+        if: always()
+        run: |
+          az vm deallocate \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.AZURE_VM_NAME }}"
+
+      - name: Merge median benchmark results for tracking
+        run: |
+          python3 - << 'EOF'
+          import glob, json
+
+          merged = {"context": {}, "benchmarks": []}
+          for path in sorted(glob.glob("bench_out/gbench_*.json")):
+              with open(path) as f:
+                  data = json.load(f)
+              if not merged["context"]:
+                  merged["context"] = data.get("context", {})
+              for b in data.get("benchmarks", []):
+                  # Keep only the median aggregate so charts aren't duplicated with mean/stddev/cv
+                  if b.get("aggregate_name") == "median" or b.get("run_type") == "iteration":
+                      merged["benchmarks"].append(b)
+
+          with open("bench_results.json", "w") as f:
+              json.dump(merged, f, indent=2)
+          print(f"Merged {len(merged['benchmarks'])} benchmark entries into bench_results.json")
+          EOF
+
+      - name: Upload raw benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ github.sha }}
+          path: |
+            bench_out/
+            bench_results.json
