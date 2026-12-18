@@ -10,6 +10,14 @@ on:
       - '.github/workflows/bench.yml'
   workflow_dispatch:
     inputs:
+      base_ref:
+        description: 'Base git ref to compare against (default: HEAD~1)'
+        required: false
+        default: 'HEAD~1'
+      head_ref:
+        description: 'Head git ref to benchmark (default: HEAD)'
+        required: false
+        default: 'HEAD'
       simd_backends:
         description: 'Space-separated SIMD backends to benchmark (avx512 avx2 sse4)'
         required: false
@@ -22,14 +30,31 @@ on:
         description: 'Element count for out-of-cache (Cold) regime'
         required: false
         default: '50000000'
+      rounds:
+        description: 'Alternating base/head rounds per SIMD backend'
+        required: false
+        default: '3'
       repetitions:
-        description: 'Number of Google Benchmark repetitions'
+        description: 'Google Benchmark repetitions per round'
         required: false
         default: '3'
       min_time:
         description: 'Minimum time per benchmark repetition (e.g. 0.1s)'
         required: false
         default: '0.1s'
+      utest_alpha:
+        description: 'Mann-Whitney U-test significance level'
+        required: false
+        default: '0.05'
+      regression_threshold_pct:
+        description: 'Minimum significant % change to report / gate on'
+        required: false
+        default: '5'
+      fail_on_regression:
+        description: 'Fail if significant regressions exceed threshold'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: azure-bench-vm
@@ -45,15 +70,54 @@ jobs:
     timeout-minutes: 45
 
     env:
+      BASE_REF: ${{ inputs.base_ref || 'HEAD~1' }}
+      HEAD_REF: ${{ inputs.head_ref || 'HEAD' }}
       SIMD_BACKENDS: ${{ inputs.simd_backends || 'avx512 avx2 sse4' }}
       BENCHMARK_FILTER: ${{ inputs.benchmark_filter || '.*' }}
       COLD_N: ${{ inputs.cold_n || '50000000' }}
+      ROUNDS: ${{ inputs.rounds || '3' }}
       REPETITIONS: ${{ inputs.repetitions || '3' }}
       MIN_TIME: ${{ inputs.min_time || '0.1s' }}
+      UTEST_ALPHA: ${{ inputs.utest_alpha || '0.05' }}
+      REGRESSION_THRESHOLD_PCT: ${{ inputs.regression_threshold_pct || '5' }}
+      FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression == true && 'true' || 'false' }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve refs and stage snapshots
+        id: refs
+        run: |
+          set -euo pipefail
+
+          HEAD_SHA="$(git rev-parse --verify "${HEAD_REF}^{commit}")"
+          HAS_BASE="false"
+          BASE_SHA=""
+          if BASE_SHA="$(git rev-parse --verify "${BASE_REF}^{commit}" 2>/dev/null)"; then
+            HAS_BASE="true"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "$BASE_REF" != "HEAD~1" ]]; then
+            echo "::error::Could not resolve base_ref: $BASE_REF"
+            exit 1
+          else
+            echo "::warning::Base ref '$BASE_REF' not found; running head-only."
+          fi
+
+          rm -rf stage
+          mkdir -p stage/head
+          git archive "$HEAD_SHA" | tar -x -C stage/head
+          if [[ "$HAS_BASE" == "true" ]]; then
+            mkdir -p stage/base
+            git archive "$BASE_SHA" | tar -x -C stage/base
+          fi
+
+          {
+            echo "has_base=$HAS_BASE"
+            echo "base_sha=$BASE_SHA"
+            echo "head_sha=$HEAD_SHA"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Azure Login
         uses: azure/login@v2
@@ -86,71 +150,111 @@ jobs:
           echo "Timed out waiting for VM on Tailscale."
           exit 1
 
-      - name: Sync repository to VM
+      - name: Sync snapshots to VM
         run: |
+          set -euo pipefail
           rsync -az --delete \
-            --rsync-path="mkdir -p ~/byte_wm_ci/src && rsync" \
+            --rsync-path="mkdir -p ~/byte_wm_ci/src_head && rsync" \
             -e "ssh -o StrictHostKeyChecking=accept-new" \
-            --exclude '.git' \
-            --exclude 'build*' \
-            ./ "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}:~/byte_wm_ci/src/"
+            stage/head/ "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}:~/byte_wm_ci/src_head/"
 
-      - name: Build, test, and benchmark on VM
+          if [[ "${{ steps.refs.outputs.has_base }}" == "true" ]]; then
+            rsync -az --delete \
+              --rsync-path="mkdir -p ~/byte_wm_ci/src_base && rsync" \
+              -e "ssh -o StrictHostKeyChecking=accept-new" \
+              stage/base/ "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}:~/byte_wm_ci/src_base/"
+          fi
+
+      - name: Build, test, and run alternating benchmarks on VM
+        env:
+          HAS_BASE: ${{ steps.refs.outputs.has_base }}
         run: |
           ssh -o StrictHostKeyChecking=accept-new \
             "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}" \
-            "SIMD_BACKENDS=$(printf '%q' "$SIMD_BACKENDS") \
+            "HAS_BASE=$(printf '%q' "$HAS_BASE") \
+             SIMD_BACKENDS=$(printf '%q' "$SIMD_BACKENDS") \
              BENCHMARK_FILTER=$(printf '%q' "$BENCHMARK_FILTER") \
              COLD_N=$(printf '%q' "$COLD_N") \
+             ROUNDS=$(printf '%q' "$ROUNDS") \
              REPETITIONS=$(printf '%q' "$REPETITIONS") \
              MIN_TIME=$(printf '%q' "$MIN_TIME") \
              bash -s" << 'EOF'
           set -euo pipefail
 
-          SRC_DIR="$HOME/byte_wm_ci/src"
-          BUILD_DIR="$HOME/byte_wm_ci/build"
-          OUT_DIR="$HOME/byte_wm_ci/out"
+          ROOT_DIR="$HOME/byte_wm_ci"
+          OUT_DIR="$ROOT_DIR/out"
           rm -rf "$OUT_DIR"
-          mkdir -p "$OUT_DIR"
+          mkdir -p "$OUT_DIR/head"
+          [[ "$HAS_BASE" == "true" ]] && mkdir -p "$OUT_DIR/base"
 
-          # Capture environment metadata for reproducibility
           {
             echo "=== Date ==="; date -u
             echo "=== Kernel ==="; uname -a
             echo "=== Compiler ==="; g++ --version | head -n 1
+            echo "=== Memory ==="; free -h
             echo "=== CPU ==="; lscpu
             echo "=== THP ==="; cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
           } > "$OUT_DIR/env.txt"
 
-          cmake -B "$BUILD_DIR" -S "$SRC_DIR" \
+          cmake -B "$ROOT_DIR/build_head" -S "$ROOT_DIR/src_head" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBYTE_WM_BUILD_TESTS=ON \
             -DBYTE_WM_RUN_AVX512_TEST=ON \
             -DBYTE_WM_BUILD_GBENCH=ON
+          cmake --build "$ROOT_DIR/build_head" -j"$(nproc)"
+          ctest --test-dir "$ROOT_DIR/build_head" --output-on-failure
 
-          cmake --build "$BUILD_DIR" -j"$(nproc)"
-          ctest --test-dir "$BUILD_DIR" --output-on-failure
+          if [[ "$HAS_BASE" == "true" ]]; then
+            cmake -B "$ROOT_DIR/build_base" -S "$ROOT_DIR/src_base" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBYTE_WM_BUILD_TESTS=OFF \
+              -DBYTE_WM_BUILD_GBENCH=ON
+            cmake --build "$ROOT_DIR/build_base" -j"$(nproc)"
+          fi
 
-          # Pin to a single non-0 physical core and disable ASLR to reduce run-to-run variance
           PIN_CORE="${PIN_CORE:-1}"
-          for backend in $SIMD_BACKENDS; do
-            BIN="$BUILD_DIR/gbench_byte_wm_${backend}"
-            echo "Running $BIN (COLD_N=$COLD_N, reps=$REPETITIONS, min_time=$MIN_TIME, filter=$BENCHMARK_FILTER)..."
+
+          run_one() {
+            local side="$1" backend="$2" round="$3"
+            local bin="$ROOT_DIR/build_${side}/gbench_byte_wm_${backend}"
+            local round_dir="$OUT_DIR/${side}/round_${round}"
+            if [[ ! -x "$bin" ]]; then
+              echo "Skipping missing binary: $bin"
+              return 0
+            fi
+            mkdir -p "$round_dir"
+            echo "[round ${round}/${ROUNDS}] ${side}/${backend}"
             BYTE_WM_COLD_N="$COLD_N" \
               taskset -c "$PIN_CORE" \
               setarch "$(uname -m)" -R \
-              "$BIN" \
+              "$bin" \
                 --benchmark_filter="$BENCHMARK_FILTER" \
                 --benchmark_min_time="$MIN_TIME" \
                 --benchmark_repetitions="$REPETITIONS" \
-                --benchmark_report_aggregates_only=true \
                 --benchmark_format=json \
-                --benchmark_out="$OUT_DIR/gbench_${backend}.json"
+                --benchmark_out="$round_dir/gbench_${backend}.json"
+          }
+
+          for backend in $SIMD_BACKENDS; do
+            for round in $(seq 1 "$ROUNDS"); do
+              if [[ "$HAS_BASE" == "true" ]]; then
+                if (( round % 2 == 1 )); then
+                  run_one base "$backend" "$round"
+                  run_one head "$backend" "$round"
+                else
+                  run_one head "$backend" "$round"
+                  run_one base "$backend" "$round"
+                fi
+              else
+                run_one head "$backend" "$round"
+              fi
+            done
           done
           EOF
 
       - name: Fetch benchmark results from VM
         run: |
+          rm -rf bench_out
           mkdir -p bench_out
           rsync -az \
             -e "ssh -o StrictHostKeyChecking=accept-new" \
@@ -164,31 +268,43 @@ jobs:
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
             --name "${{ vars.AZURE_VM_NAME }}"
 
-      - name: Merge median benchmark results for tracking
+      - name: Compare base vs head
+        env:
+          HAS_BASE: ${{ steps.refs.outputs.has_base }}
+          BASE_SHA: ${{ steps.refs.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
         run: |
-          python3 - << 'EOF'
-          import glob, json
+          set -euo pipefail
+          if [[ "$HAS_BASE" == "true" ]]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-scipy python3-numpy
+            git clone --quiet --depth 1 --branch v1.9.1 https://github.com/google/benchmark.git /tmp/gbench-tools
+          fi
+          python3 bench/compare.py \
+            --bench-out bench_out \
+            --gbench-compare /tmp/gbench-tools/tools/compare.py \
+            --base-label "${BASE_SHA:0:7}" \
+            --head-label "${HEAD_SHA:0:7}" \
+            --alpha "$UTEST_ALPHA" \
+            --threshold "$REGRESSION_THRESHOLD_PCT" \
+            --step-summary "$GITHUB_STEP_SUMMARY"
 
-          merged = {"context": {}, "benchmarks": []}
-          for path in sorted(glob.glob("bench_out/gbench_*.json")):
-              with open(path) as f:
-                  data = json.load(f)
-              if not merged["context"]:
-                  merged["context"] = data.get("context", {})
-              for b in data.get("benchmarks", []):
-                  # Keep only the median aggregate so charts aren't duplicated with mean/stddev/cv
-                  if b.get("aggregate_name") == "median" or b.get("run_type") == "iteration":
-                      merged["benchmarks"].append(b)
-
-          with open("bench_results.json", "w") as f:
-              json.dump(merged, f, indent=2)
-          print(f"Merged {len(merged['benchmarks'])} benchmark entries into bench_results.json")
-          EOF
-
-      - name: Upload raw benchmark artifacts
+      - name: Upload benchmark artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: bench-results-${{ github.sha }}
+          name: bench-results-${{ steps.refs.outputs.head_sha }}
           path: |
             bench_out/
             bench_results.json
+            bench_results_base.json
+            bench_comparison.json
+            bench_compare.txt
+            bench_summary.md
+          if-no-files-found: ignore
+
+      - name: Enforce regression gate
+        if: ${{ env.FAIL_ON_REGRESSION == 'true' && steps.refs.outputs.has_base == 'true' }}
+        run: |
+          python3 bench/compare.py \
+            --check-only bench_comparison.json \
+            --alpha "$UTEST_ALPHA" \
+            --threshold "$REGRESSION_THRESHOLD_PCT"
