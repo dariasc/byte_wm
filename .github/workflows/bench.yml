@@ -23,9 +23,14 @@ on:
         required: false
         default: 'avx512 avx2 sse4'
       benchmark_filter:
-        description: 'Google Benchmark regex filter (default includes sweep_bsize)'
+        description: 'Google Benchmark regex filter (default excludes sweep_bsize)'
         required: false
-        default: '.*'
+        default: '-sweep_bsize'
+      include_sdsl:
+        description: 'Run sdsl::wm_int baseline on the same VM boot'
+        required: false
+        type: boolean
+        default: true
       cold_n:
         description: 'Element count for out-of-cache (Cold) regime'
         required: false
@@ -73,7 +78,8 @@ jobs:
       BASE_REF: ${{ inputs.base_ref || 'HEAD~1' }}
       HEAD_REF: ${{ inputs.head_ref || 'HEAD' }}
       SIMD_BACKENDS: ${{ inputs.simd_backends || 'avx512 avx2 sse4' }}
-      BENCHMARK_FILTER: ${{ inputs.benchmark_filter || '.*' }}
+      BENCHMARK_FILTER: ${{ inputs.benchmark_filter || '-sweep_bsize' }}
+      INCLUDE_SDSL: ${{ github.event_name == 'push' && 'true' || (inputs.include_sdsl == true && 'true' || 'false') }}
       COLD_N: ${{ inputs.cold_n || '50000000' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
       REPETITIONS: ${{ inputs.repetitions || '3' }}
@@ -172,6 +178,7 @@ jobs:
           ssh -o StrictHostKeyChecking=accept-new \
             "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}" \
             "HAS_BASE=$(printf '%q' "$HAS_BASE") \
+             INCLUDE_SDSL=$(printf '%q' "$INCLUDE_SDSL") \
              SIMD_BACKENDS=$(printf '%q' "$SIMD_BACKENDS") \
              BENCHMARK_FILTER=$(printf '%q' "$BENCHMARK_FILTER") \
              COLD_N=$(printf '%q' "$COLD_N") \
@@ -186,6 +193,7 @@ jobs:
           rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR/head"
           [[ "$HAS_BASE" == "true" ]] && mkdir -p "$OUT_DIR/base"
+          [[ "$INCLUDE_SDSL" == "true" ]] && mkdir -p "$OUT_DIR/sdsl"
 
           {
             echo "=== Date ==="; date -u
@@ -196,11 +204,15 @@ jobs:
             echo "=== THP ==="; cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
           } > "$OUT_DIR/env.txt"
 
+          SDSL_OPT="OFF"
+          [[ "$INCLUDE_SDSL" == "true" ]] && SDSL_OPT="ON"
+
           cmake -B "$ROOT_DIR/build_head" -S "$ROOT_DIR/src_head" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBYTE_WM_BUILD_TESTS=ON \
             -DBYTE_WM_RUN_AVX512_TEST=ON \
-            -DBYTE_WM_BUILD_GBENCH=ON
+            -DBYTE_WM_BUILD_GBENCH=ON \
+            -DBYTE_WM_BUILD_SDSL="$SDSL_OPT"
           cmake --build "$ROOT_DIR/build_head" -j"$(nproc)"
           ctest --test-dir "$ROOT_DIR/build_head" --output-on-failure
 
@@ -208,7 +220,8 @@ jobs:
             cmake -B "$ROOT_DIR/build_base" -S "$ROOT_DIR/src_base" \
               -DCMAKE_BUILD_TYPE=Release \
               -DBYTE_WM_BUILD_TESTS=OFF \
-              -DBYTE_WM_BUILD_GBENCH=ON
+              -DBYTE_WM_BUILD_GBENCH=ON \
+              -DBYTE_WM_BUILD_SDSL=OFF
             cmake --build "$ROOT_DIR/build_base" -j"$(nproc)"
           fi
 
@@ -235,8 +248,29 @@ jobs:
                 --benchmark_out="$round_dir/gbench_${backend}.json"
           }
 
-          for backend in $SIMD_BACKENDS; do
-            for round in $(seq 1 "$ROUNDS"); do
+          run_sdsl() {
+            local round="$1"
+            local bin="$ROOT_DIR/build_head/gbench_sdsl"
+            local round_dir="$OUT_DIR/sdsl/round_${round}"
+            if [[ ! -x "$bin" ]]; then
+              echo "Skipping missing binary: $bin"
+              return 0
+            fi
+            mkdir -p "$round_dir"
+            echo "[round ${round}/${ROUNDS}] sdsl"
+            BYTE_WM_COLD_N="$COLD_N" \
+              taskset -c "$PIN_CORE" \
+              setarch "$(uname -m)" -R \
+              "$bin" \
+                --benchmark_filter="$BENCHMARK_FILTER" \
+                --benchmark_min_time="$MIN_TIME" \
+                --benchmark_repetitions="$REPETITIONS" \
+                --benchmark_format=json \
+                --benchmark_out="$round_dir/gbench_sdsl.json"
+          }
+
+          for round in $(seq 1 "$ROUNDS"); do
+            for backend in $SIMD_BACKENDS; do
               if [[ "$HAS_BASE" == "true" ]]; then
                 if (( round % 2 == 1 )); then
                   run_one base "$backend" "$round"
@@ -249,6 +283,9 @@ jobs:
                 run_one head "$backend" "$round"
               fi
             done
+            if [[ "$INCLUDE_SDSL" == "true" ]]; then
+              run_sdsl "$round"
+            fi
           done
           EOF
 
@@ -296,6 +333,7 @@ jobs:
             bench_out/
             bench_results.json
             bench_results_base.json
+            bench_results_sdsl.json
             bench_comparison.json
             bench_compare.txt
             bench_summary.md

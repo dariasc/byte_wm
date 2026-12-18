@@ -126,6 +126,92 @@ def render_markdown(
     return "\n".join(lines)
 
 
+def render_sdsl_section(head_json: Path, sdsl_json: Path) -> str:
+    head = json.loads(head_json.read_text(encoding="utf-8"))
+    sdsl = json.loads(sdsl_json.read_text(encoding="utf-8"))
+
+    # (op, regime) -> (ns, bpe)
+    sdsl_map: dict[tuple[str, str], tuple[float, float | None]] = {}
+    for b in sdsl.get("benchmarks", []):
+        if b.get("aggregate_name") != "median":
+            continue
+        parts = b["run_name"].split("/")
+        if len(parts) == 4:
+            op, _, _, regime = parts
+            sdsl_map[(op, regime)] = (b["real_time"], b.get("bytes_per_elem"))
+
+    # (rank, simd) -> {(op, regime): (ns, bpe)}
+    wm_map: dict[tuple[str, str], dict[tuple[str, str], tuple[float, float | None]]] = defaultdict(dict)
+    for b in head.get("benchmarks", []):
+        if b.get("aggregate_name") != "median":
+            continue
+        parts = b["run_name"].split("/")
+        if len(parts) == 5 and parts[0] != "sweep_bsize":
+            op, rank, _, regime, simd = parts
+            wm_map[(rank, simd)][(op, regime)] = (b["real_time"], b.get("bytes_per_elem"))
+
+    if not sdsl_map or not wm_map:
+        return ""
+
+    simd_order = {"avx512": 0, "avx2": 1, "sse4.1": 2}
+    rank_order = {"Bidir": 0, "Compressed": 1}
+    cols = sorted(wm_map.keys(), key=lambda rs: (simd_order.get(rs[1], 9), rank_order.get(rs[0], 9), rs))
+    col_labels = [f"{'Comp' if r == 'Compressed' else r} ({s})" for r, s in cols]
+
+    lines = ["## vs `sdsl::wm_int`", ""]
+
+    # Space table
+    ranks = sorted({r for r, _ in cols}, key=lambda r: rank_order.get(r, 9))
+    lines += [
+        "| BPE | `sdsl::wm_int` | " + " | ".join(f"`byte_wm` {r}" for r in ranks) + " |",
+        "|---|---:|" + "---:|" * len(ranks),
+    ]
+    for regime in ("Hot", "Cold"):
+        sdsl_bpes = [bpe for (op, reg), (_, bpe) in sdsl_map.items() if reg == regime and bpe is not None]
+        if not sdsl_bpes:
+            continue
+        row = [regime, f"{sdsl_bpes[0]:.2f}"]
+        for r in ranks:
+            bpes = [
+                bpe
+                for (rk, _), ops in wm_map.items()
+                if rk == r
+                for (_, reg), (_, bpe) in ops.items()
+                if reg == regime and bpe is not None
+            ]
+            row.append(f"{bpes[0]:.2f}" if bpes else "-")
+        lines.append("| " + " | ".join(row) + " |")
+    lines.append("")
+
+    # Latency tables per regime
+    op_order = ["access", "access_dep", "rank", "rank_dep", "select", "inverse_select"]
+    for regime in ("Hot", "Cold"):
+        ops = [op for op in op_order if (op, regime) in sdsl_map]
+        if not ops:
+            continue
+        lines += [
+            f"### {regime} (ns, speedup vs `sdsl::wm_int`)",
+            "",
+            "| Op | `sdsl::wm_int` | " + " | ".join(col_labels) + " |",
+            "|---|---:|" + "---:|" * len(cols),
+        ]
+        for op in ops:
+            sdsl_ns = sdsl_map[(op, regime)][0]
+            row = [f"`{op}`", f"{sdsl_ns:.1f}"]
+            for key in cols:
+                entry = wm_map[key].get((op, regime))
+                if entry is None:
+                    row.append("-")
+                else:
+                    ns = entry[0]
+                    sp = sdsl_ns / ns if ns > 0 else 0.0
+                    row.append(f"{ns:.1f} ({sp:.2f}x)")
+            lines.append("| " + " | ".join(row) + " |")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 def find_gbench_compare(explicit: Path | None) -> Path:
     if explicit:
         return explicit
@@ -144,6 +230,7 @@ def main() -> int:
     ap.add_argument("--bench-out", type=Path, help="Directory containing head/ and optional base/")
     ap.add_argument("--base-dir", type=Path, help="Base JSON directory (overrides <bench-out>/base)")
     ap.add_argument("--head-dir", type=Path, help="Head JSON directory (overrides <bench-out>/head)")
+    ap.add_argument("--sdsl-dir", type=Path, help="SDSL JSON directory (overrides <bench-out>/sdsl)")
     ap.add_argument("--gbench-compare", type=Path, help="Path to google/benchmark/tools/compare.py")
     ap.add_argument("--base-label", default="base")
     ap.add_argument("--head-label", default="head")
@@ -166,12 +253,14 @@ def main() -> int:
 
     head_dir = args.head_dir or (args.bench_out / "head" if args.bench_out else None)
     base_dir = args.base_dir or (args.bench_out / "base" if args.bench_out else None)
+    sdsl_dir = args.sdsl_dir or (args.bench_out / "sdsl" if args.bench_out else None)
     if not head_dir or not head_dir.is_dir():
         raise SystemExit(f"ERROR: head directory not found: {head_dir}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     head_json = args.out_dir / "bench_results.json"
     base_json = args.out_dir / "bench_results_base.json"
+    sdsl_json = args.out_dir / "bench_results_sdsl.json"
     cmp_json = args.out_dir / "bench_comparison.json"
     cmp_txt = args.out_dir / "bench_compare.txt"
     summary_md = args.out_dir / "bench_summary.md"
@@ -179,9 +268,14 @@ def main() -> int:
     if not merge_side(head_dir, head_json):
         raise SystemExit(f"ERROR: no gbench_*.json files under {head_dir}")
 
+    has_sdsl = bool(sdsl_dir and sdsl_dir.is_dir() and merge_side(sdsl_dir, sdsl_json))
+    sdsl_md = render_sdsl_section(head_json, sdsl_json) if has_sdsl else ""
+
     has_base = bool(base_dir and base_dir.is_dir() and merge_side(base_dir, base_json))
     if not has_base:
         md = f"## Benchmark (`{args.head_label}`)\n\nHead-only run (no base commit).\n"
+        if sdsl_md:
+            md += "\n" + sdsl_md
         summary_md.write_text(md, encoding="utf-8")
         if args.step_summary:
             with args.step_summary.open("a", encoding="utf-8") as f:
@@ -211,6 +305,8 @@ def main() -> int:
 
     diff = json.loads(cmp_json.read_text(encoding="utf-8"))
     md = render_markdown(diff, res.stdout, args.base_label, args.head_label, args.alpha, args.threshold)
+    if sdsl_md:
+        md += "\n" + sdsl_md
     summary_md.write_text(md, encoding="utf-8")
     if args.step_summary:
         with args.step_summary.open("a", encoding="utf-8") as f:

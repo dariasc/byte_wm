@@ -9,6 +9,7 @@ target_include_directories(byte_wm INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include
 option(BYTE_WM_BUILD_TESTS "Build the byte_wm test suite" ${PROJECT_IS_TOP_LEVEL})
 option(BYTE_WM_RUN_AVX512_TEST "Register AVX-512 test with CTest (requires AVX-512 CPU)" OFF)
 option(BYTE_WM_BUILD_GBENCH "Build the Google Benchmark suite" OFF)
+option(BYTE_WM_BUILD_SDSL "Build the sdsl-lite baseline benchmark (requires BYTE_WM_BUILD_GBENCH)" OFF)
 
 if(BYTE_WM_BUILD_TESTS)
     include(CTest)
@@ -64,4 +65,24 @@ if(BYTE_WM_BUILD_GBENCH)
             target_compile_options(${target} PRIVATE -O3 -Wall -Wextra)
         endif()
     endforeach()
+
+    if(BYTE_WM_BUILD_SDSL)
+        include(FetchContent)
+        set(SDSL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(SDSL_BUILD_TUTORIAL OFF CACHE BOOL "" FORCE)
+        set(SDSL_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            sdsl-lite
+            GIT_REPOSITORY https://github.com/xxsds/sdsl-lite.git
+            GIT_TAG 7696536affb18144db909e8cf8f7eafef1431b6c
+            GIT_SHALLOW TRUE
+        )
+        FetchContent_MakeAvailable(sdsl-lite)
+
+        add_executable(gbench_sdsl bench/gbench_sdsl.cpp)
+        target_link_libraries(gbench_sdsl PRIVATE sdsl-lite::sdsl-lite benchmark::benchmark)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(gbench_sdsl PRIVATE -O3 -march=native -Wall -Wextra)
+        endif()
+    endif()
 endif()
