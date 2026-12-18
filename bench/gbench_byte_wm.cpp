@@ -329,8 +329,8 @@ void BM_backward_step(benchmark::State& state) {
 
 // Uniform synthetic baseline in both Hot (L2) and Cold (DRAM).
 // Skewed / run-heavy workloads will be benchmarked separately on real data.
-REG_SUITE("Bidir", byte_wm::detail::BidirectionalByteRank, "Uniform", Dist::Uniform, "Hot", Regime::Hot);
-REG_SUITE("Bidir", byte_wm::detail::BidirectionalByteRank, "Uniform", Dist::Uniform, "Cold", Regime::Cold);
+REG_SUITE("Plain", byte_wm::detail::PlainByteRank, "Uniform", Dist::Uniform, "Hot", Regime::Hot);
+REG_SUITE("Plain", byte_wm::detail::PlainByteRank, "Uniform", Dist::Uniform, "Cold", Regime::Cold);
 REG_SUITE("Compressed", byte_wm::detail::CompressedByteRank, "Uniform", Dist::Uniform, "Hot", Regime::Hot);
 REG_SUITE("Compressed", byte_wm::detail::CompressedByteRank, "Uniform", Dist::Uniform, "Cold", Regime::Cold);
 
@@ -338,18 +338,18 @@ REG_SUITE("Compressed", byte_wm::detail::CompressedByteRank, "Uniform", Dist::Un
 
 // On-demand block size sweep (excluded from default CI filter via -sweep_bsize)
 #define REG_BSIZE_SWEEP(BS)                                                                                  \
-    BENCHMARK_TEMPLATE(BM_access, BS, byte_wm::detail::BidirectionalByteRank, Dist::Uniform, Regime::Hot)    \
-        ->Name("sweep_bsize/access/Bidir/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                          \
-    BENCHMARK_TEMPLATE(BM_access, BS, byte_wm::detail::BidirectionalByteRank, Dist::Uniform, Regime::Cold)   \
-        ->Name("sweep_bsize/access/Bidir/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME);                         \
-    BENCHMARK_TEMPLATE(BM_rank, BS, byte_wm::detail::BidirectionalByteRank, Dist::Uniform, Regime::Hot)      \
-        ->Name("sweep_bsize/rank/Bidir/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                            \
-    BENCHMARK_TEMPLATE(BM_rank, BS, byte_wm::detail::BidirectionalByteRank, Dist::Uniform, Regime::Cold)     \
-        ->Name("sweep_bsize/rank/Bidir/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME);                           \
-    BENCHMARK_TEMPLATE(BM_select, BS, byte_wm::detail::BidirectionalByteRank, Dist::Uniform, Regime::Hot)    \
-        ->Name("sweep_bsize/select/Bidir/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                          \
-    BENCHMARK_TEMPLATE(BM_select, BS, byte_wm::detail::BidirectionalByteRank, Dist::Uniform, Regime::Cold)   \
-        ->Name("sweep_bsize/select/Bidir/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME)
+    BENCHMARK_TEMPLATE(BM_access, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot)    \
+        ->Name("sweep_bsize/access/Plain/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                          \
+    BENCHMARK_TEMPLATE(BM_access, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold)   \
+        ->Name("sweep_bsize/access/Plain/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME);                         \
+    BENCHMARK_TEMPLATE(BM_rank, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot)      \
+        ->Name("sweep_bsize/rank/Plain/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                            \
+    BENCHMARK_TEMPLATE(BM_rank, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold)     \
+        ->Name("sweep_bsize/rank/Plain/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME);                           \
+    BENCHMARK_TEMPLATE(BM_select, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot)    \
+        ->Name("sweep_bsize/select/Plain/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                          \
+    BENCHMARK_TEMPLATE(BM_select, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold)   \
+        ->Name("sweep_bsize/select/Plain/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME)
 
 REG_BSIZE_SWEEP(1024);
 REG_BSIZE_SWEEP(2048);

@@ -154,7 +154,7 @@ def render_sdsl_section(head_json: Path, sdsl_json: Path) -> str:
         return ""
 
     simd_order = {"avx512": 0, "avx2": 1, "sse4.1": 2}
-    rank_order = {"Bidir": 0, "Compressed": 1}
+    rank_order = {"Plain": 0, "Bidir": 0, "Compressed": 1}
     cols = sorted(wm_map.keys(), key=lambda rs: (simd_order.get(rs[1], 9), rank_order.get(rs[0], 9), rs))
     col_labels = [f"{'Comp' if r == 'Compressed' else r} ({s})" for r, s in cols]
 

@@ -96,7 +96,7 @@ struct leap_cache {
 };
 
 template <size_t B_SIZE = 2048,
-          template <size_t, size_t> class ByteRank = detail::BidirectionalByteRank>
+          template <size_t, size_t> class ByteRank = detail::PlainByteRank>
 class byte_wm {
 public:
     static constexpr bool is_multiary = true;
@@ -310,7 +310,7 @@ public:
         size_type leaf_pos = start + r;
         for (int l = k_byte - 1; l >= 0; --l) {
             uint8_t byte = (c >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::BidirectionalByteRank<B_SIZE, 65536>>) {
+            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::PlainByteRank<B_SIZE, 65536>>) {
                 leaf_pos = byte_levels[l].index.select_from(byte, leaf_pos - byte_levels[l].C[byte], idx_stack[l]);
             } else {
                 leaf_pos = byte_levels[l].index.select(byte, leaf_pos - byte_levels[l].C[byte]);
@@ -342,7 +342,7 @@ public:
         size_type leaf_pos = start + r;
         for (int l = k_byte - 1; l >= 0; --l) {
             uint8_t byte = (c >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::BidirectionalByteRank<B_SIZE, 65536>>) {
+            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::PlainByteRank<B_SIZE, 65536>>) {
                 leaf_pos = byte_levels[l].index.select_interp(byte, leaf_pos - byte_levels[l].C[byte], idx_stack[l]);
             } else {
                 leaf_pos = byte_levels[l].index.select(byte, leaf_pos - byte_levels[l].C[byte]);
@@ -1317,7 +1317,7 @@ public:
         written_bytes += write_pod(max_val, out);
 
         for (int l = 0; l < k_byte; ++l) {
-            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::BidirectionalByteRank<B_SIZE, 65536>>) {
+            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::PlainByteRank<B_SIZE, 65536>>) {
                 written_bytes += write_pod(byte_levels[l].index.n, out);
                 written_bytes += write_vec(byte_levels[l].index.data, out);
                 written_bytes += write_vec(byte_levels[l].C, out);
@@ -1341,7 +1341,7 @@ public:
 
         byte_levels.resize(k_byte);
         for (int l = 0; l < k_byte; ++l) {
-            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::BidirectionalByteRank<B_SIZE, 65536>>) {
+            if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::PlainByteRank<B_SIZE, 65536>>) {
                 read_pod(byte_levels[l].index.n, in);
                 read_vec(byte_levels[l].index.data, in);
                 read_vec(byte_levels[l].C, in);

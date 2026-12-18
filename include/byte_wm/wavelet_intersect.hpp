@@ -2,7 +2,7 @@
  * wavelet_intersect.hpp
  *
  * SIMD-accelerated parallel multi-interval wavelet intersection for byte_wm
- * (supports both BidirectionalByteRank / b-ring and CompressedByteRank / cb-ring,
+ * (supports both PlainByteRank / b-ring and CompressedByteRank / cb-ring,
  *  as well as heterogeneous WMs sharing the same k_byte in b-uring / cb-uring).
  */
 

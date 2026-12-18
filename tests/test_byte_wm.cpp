@@ -22,7 +22,7 @@
 
 namespace {
 
-template <size_t B_SIZE, template <size_t, size_t> class ByteRank = byte_wm::detail::BidirectionalByteRank>
+template <size_t B_SIZE, template <size_t, size_t> class ByteRank = byte_wm::detail::PlainByteRank>
 void test_differential(const std::vector<uint64_t>& input, const char* label) {
     std::cout << "Running differential test: " << label << " (n=" << input.size()
               << ", B_SIZE=" << B_SIZE << ")...\n";
@@ -361,9 +361,9 @@ void test_random_cases() {
 
 void test_multi_superblock_select_impl(const std::vector<uint64_t>& v, const char* label) {
     (void)label;
-    using WM_Bidir = byte_wm::byte_wm<2048, byte_wm::detail::BidirectionalByteRank>;
+    using WM_Plain = byte_wm::byte_wm<2048, byte_wm::detail::PlainByteRank>;
     using WM_Comp = byte_wm::byte_wm<2048, byte_wm::detail::CompressedByteRank>;
-    WM_Bidir bidir(v);
+    WM_Plain plain(v);
     WM_Comp comp(v);
 
     std::vector<uint64_t> check_vals = {0, 1, 2, 3, 42, 200, 1000};
@@ -372,19 +372,19 @@ void test_multi_superblock_select_impl(const std::vector<uint64_t>& v, const cha
         for (size_t i = 0; i < v.size(); ++i) {
             if (v[i] == val) pos.push_back(i);
         }
-        CHECK(bidir.select(0, val) == v.size());
+        CHECK(plain.select(0, val) == v.size());
         CHECK(comp.select(0, val) == v.size());
-        CHECK(bidir.select(pos.size() + 1, val) == v.size());
+        CHECK(plain.select(pos.size() + 1, val) == v.size());
         CHECK(comp.select(pos.size() + 1, val) == v.size());
         if (pos.empty()) continue;
 
         // Check first, last, and evenly spaced occurrences across all superblocks
         size_t step = std::max<size_t>(1, pos.size() / 64);
         for (size_t idx = 0; idx < pos.size(); idx += step) {
-            CHECK(bidir.select(idx + 1, val) == pos[idx]);
+            CHECK(plain.select(idx + 1, val) == pos[idx]);
             CHECK(comp.select(idx + 1, val) == pos[idx]);
         }
-        CHECK(bidir.select(pos.size(), val) == pos.back());
+        CHECK(plain.select(pos.size(), val) == pos.back());
         CHECK(comp.select(pos.size(), val) == pos.back());
     }
 }

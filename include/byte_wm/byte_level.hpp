@@ -1,7 +1,7 @@
 /*
  * byte_level.hpp
  *
- * Bidirectional Byte Rank Index with 2-level sampling (Superblock/Block)
+ * Plain Byte Rank Index with 2-level sampling (Superblock/Block)
  * and AVX2 SIMD scanning.
  */
 
@@ -51,7 +51,7 @@
 namespace byte_wm::detail {
 
 template <size_t B_SIZE = 2048, size_t S_SIZE = 65536>
-class BidirectionalByteRank {
+class PlainByteRank {
 private:
     static BYTE_WM_ALWAYS_INLINE uint32_t count_bytes(const uint8_t* ptr, size_t len, uint8_t c) {
         return simd::count_bytes(ptr, len, c);
@@ -137,7 +137,7 @@ public:
 
     inline uint32_t rank_prefetch_next(
         uint8_t c, size_t idx,
-        const BidirectionalByteRank* next_idx, uint8_t next_c, uint64_t cur_C) const {
+        const PlainByteRank* next_idx, uint8_t next_c, uint64_t cur_C) const {
         if (__builtin_expect(idx == 0, 0)) return 0;
         if (__builtin_expect(idx > n, 0)) idx = n;
 
@@ -179,7 +179,7 @@ public:
     }
 
     inline uint32_t rank_prefetch_data(
-        uint8_t c, size_t idx, const BidirectionalByteRank* next_idx, uint64_t cur_C) const {
+        uint8_t c, size_t idx, const PlainByteRank* next_idx, uint64_t cur_C) const {
         if (__builtin_expect(idx == 0, 0)) return 0;
         if (__builtin_expect(idx > n, 0)) idx = n;
 
@@ -381,7 +381,7 @@ public:
 
     inline std::pair<size_t, size_t> rank_pair_prefetch_next(
         uint8_t c, size_t l, size_t r_plus_1,
-        const BidirectionalByteRank* next_idx, uint8_t next_c, uint64_t cur_C) const {
+        const PlainByteRank* next_idx, uint8_t next_c, uint64_t cur_C) const {
         size_t rl = rank_prefetch_next(c, l, next_idx, next_c, cur_C);
         if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
         if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
@@ -392,7 +392,7 @@ public:
 
     inline std::pair<size_t, size_t> rank_pair_prefetch_data(
         uint8_t c, size_t l, size_t r_plus_1,
-        const BidirectionalByteRank* next_idx, uint64_t cur_C) const {
+        const PlainByteRank* next_idx, uint64_t cur_C) const {
         size_t rl = rank_prefetch_data(c, l, next_idx, cur_C);
         if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
         if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
