@@ -11,55 +11,18 @@ on:
   workflow_dispatch:
     inputs:
       base_ref:
-        description: 'Base git ref to compare against (default: HEAD~1)'
+        description: 'Base git ref to compare against'
         required: false
         default: 'HEAD~1'
-      head_ref:
-        description: 'Head git ref to benchmark (default: HEAD)'
-        required: false
-        default: 'HEAD'
-      simd_backends:
-        description: 'Space-separated SIMD backends to benchmark (avx512 avx2 sse4)'
-        required: false
-        default: 'avx512 avx2 sse4'
       benchmark_filter:
-        description: 'Google Benchmark regex filter (default excludes sweep_bsize)'
+        description: 'Google Benchmark regex filter'
         required: false
         default: '-sweep_bsize'
       include_sdsl:
-        description: 'Run sdsl::wm_int baseline on the same VM boot'
+        description: 'Run sdsl::wm_int baseline'
         required: false
         type: boolean
         default: true
-      cold_n:
-        description: 'Element count for out-of-cache (Cold) regime'
-        required: false
-        default: '50000000'
-      rounds:
-        description: 'Alternating base/head rounds per SIMD backend'
-        required: false
-        default: '3'
-      repetitions:
-        description: 'Google Benchmark repetitions per round'
-        required: false
-        default: '3'
-      min_time:
-        description: 'Minimum time per benchmark repetition (e.g. 0.1s)'
-        required: false
-        default: '0.1s'
-      utest_alpha:
-        description: 'Mann-Whitney U-test significance level'
-        required: false
-        default: '0.05'
-      regression_threshold_pct:
-        description: 'Minimum significant % change to report / gate on'
-        required: false
-        default: '5'
-      fail_on_regression:
-        description: 'Fail if significant regressions exceed threshold'
-        required: false
-        type: boolean
-        default: false
 
 concurrency:
   group: azure-bench-vm
@@ -76,17 +39,15 @@ jobs:
 
     env:
       BASE_REF: ${{ inputs.base_ref || 'HEAD~1' }}
-      HEAD_REF: ${{ inputs.head_ref || 'HEAD' }}
-      SIMD_BACKENDS: ${{ inputs.simd_backends || 'avx512 avx2 sse4' }}
       BENCHMARK_FILTER: ${{ inputs.benchmark_filter || '-sweep_bsize' }}
       INCLUDE_SDSL: ${{ github.event_name == 'push' && 'true' || (inputs.include_sdsl == true && 'true' || 'false') }}
-      COLD_N: ${{ inputs.cold_n || '50000000' }}
-      ROUNDS: ${{ inputs.rounds || '3' }}
-      REPETITIONS: ${{ inputs.repetitions || '3' }}
-      MIN_TIME: ${{ inputs.min_time || '0.1s' }}
-      UTEST_ALPHA: ${{ inputs.utest_alpha || '0.05' }}
-      REGRESSION_THRESHOLD_PCT: ${{ inputs.regression_threshold_pct || '5' }}
-      FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression == true && 'true' || 'false' }}
+      SIMD_BACKENDS: 'avx512 avx2 sse4'
+      COLD_N: '50000000'
+      ROUNDS: '3'
+      REPETITIONS: '3'
+      MIN_TIME: '0.1s'
+      UTEST_ALPHA: '0.05'
+      REGRESSION_THRESHOLD_PCT: '5'
 
     steps:
       - name: Checkout
@@ -99,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          HEAD_SHA="$(git rev-parse --verify "${HEAD_REF}^{commit}")"
+          HEAD_SHA="$(git rev-parse --verify "HEAD^{commit}")"
           HAS_BASE="false"
           BASE_SHA=""
           if BASE_SHA="$(git rev-parse --verify "${BASE_REF}^{commit}" 2>/dev/null)"; then
@@ -338,11 +299,3 @@ jobs:
             bench_compare.txt
             bench_summary.md
           if-no-files-found: ignore
-
-      - name: Enforce regression gate
-        if: ${{ env.FAIL_ON_REGRESSION == 'true' && steps.refs.outputs.has_base == 'true' }}
-        run: |
-          python3 bench/compare.py \
-            --check-only bench_comparison.json \
-            --alpha "$UTEST_ALPHA" \
-            --threshold "$REGRESSION_THRESHOLD_PCT"
