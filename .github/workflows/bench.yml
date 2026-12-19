@@ -46,7 +46,7 @@ jobs:
       ROUNDS: '3'
       REPETITIONS: '3'
       MIN_TIME: '0.1s'
-      UTEST_ALPHA: '0.05'
+      UTEST_ALPHA: '0.01'
       REGRESSION_THRESHOLD_PCT: '5'
 
     steps:

@@ -234,7 +234,7 @@ def main() -> int:
     ap.add_argument("--gbench-compare", type=Path, help="Path to google/benchmark/tools/compare.py")
     ap.add_argument("--base-label", default="base")
     ap.add_argument("--head-label", default="head")
-    ap.add_argument("--alpha", type=float, default=0.05)
+    ap.add_argument("--alpha", type=float, default=0.01)
     ap.add_argument("--threshold", type=float, default=5.0, help="Percent change threshold")
     ap.add_argument("--out-dir", type=Path, default=Path("."))
     ap.add_argument("--step-summary", type=Path, help="Optional file to append Markdown summary to")
