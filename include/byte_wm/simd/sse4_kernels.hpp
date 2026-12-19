@@ -100,6 +100,27 @@ static BYTE_WM_SIMD_INLINE size_t select_bytes(const uint8_t* ptr, size_t len, u
     return len;
 }
 
+static BYTE_WM_SIMD_INLINE size_t select_bytes_backward(const uint8_t* ptr, size_t len, uint8_t c, uint32_t rev_rem) {
+    const __m128i tgt = _mm_set1_epi8(static_cast<char>(c));
+    size_t end = len;
+    while (end >= 16) {
+        end -= 16;
+        uint32_t mask = static_cast<uint32_t>(
+            _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + end)), tgt)));
+        uint32_t pop = popcnt32(mask);
+        if (rev_rem < pop) return end + select_in_word32(mask, pop - 1 - rev_rem);
+        rev_rem -= pop;
+    }
+    while (end > 0) {
+        --end;
+        if (ptr[end] == c) {
+            if (rev_rem == 0) return end;
+            rev_rem--;
+        }
+    }
+    return len;
+}
+
 static BYTE_WM_SIMD_INLINE __m128i filter_ge_u8(__m128i chunk, __m128i tgt, __m128i all_ff) {
     __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(chunk, tgt), chunk);
     return _mm_blendv_epi8(all_ff, chunk, ge);

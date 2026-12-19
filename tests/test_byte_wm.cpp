@@ -305,6 +305,14 @@ void test_differential(const std::vector<uint64_t>& input, const char* label) {
     for (size_t i = 0; i < n; ++i) {
         CHECK(loaded[i] == input[i]);
     }
+    for (uint64_t val : sample_vals) {
+        CHECK(loaded.select(1, val) == wm.select(1, val));
+        size_t total_occ = wm.rank(n, val);
+        if (total_occ > 0) {
+            CHECK(loaded.select(total_occ, val) == wm.select(total_occ, val));
+        }
+        CHECK(loaded.select(total_occ + 1, val) == n);
+    }
 }
 
 void test_random_cases() {
@@ -359,14 +367,24 @@ void test_random_cases() {
     }
 }
 
-void test_multi_superblock_select_impl(const std::vector<uint64_t>& v, const char* label) {
+void test_multi_superblock_select_impl(const std::vector<uint64_t>& v,
+                                       const std::vector<uint64_t>& check_vals,
+                                       const char* label) {
     (void)label;
     using WM_Plain = byte_wm::byte_wm<2048, byte_wm::detail::PlainByteRank>;
     using WM_Comp = byte_wm::byte_wm<2048, byte_wm::detail::CompressedByteRank>;
     WM_Plain plain(v);
     WM_Comp comp(v);
 
-    std::vector<uint64_t> check_vals = {0, 1, 2, 3, 42, 200, 1000};
+    // Verify serialize/load preserves select sample tables
+    std::stringstream ssp, ssc;
+    plain.serialize(ssp);
+    comp.serialize(ssc);
+    WM_Plain plain_loaded;
+    WM_Comp comp_loaded;
+    plain_loaded.load(ssp);
+    comp_loaded.load(ssc);
+
     for (uint64_t val : check_vals) {
         std::vector<size_t> pos;
         for (size_t i = 0; i < v.size(); ++i) {
@@ -374,18 +392,28 @@ void test_multi_superblock_select_impl(const std::vector<uint64_t>& v, const cha
         }
         CHECK(plain.select(0, val) == v.size());
         CHECK(comp.select(0, val) == v.size());
+        CHECK(plain_loaded.select(0, val) == v.size());
+        CHECK(comp_loaded.select(0, val) == v.size());
         CHECK(plain.select(pos.size() + 1, val) == v.size());
         CHECK(comp.select(pos.size() + 1, val) == v.size());
+        CHECK(plain_loaded.select(pos.size() + 1, val) == v.size());
+        CHECK(comp_loaded.select(pos.size() + 1, val) == v.size());
         if (pos.empty()) continue;
 
-        // Check first, last, and evenly spaced occurrences across all superblocks
+        // Check first, last, sample boundaries (255, 256, 257, 511, 512), and evenly spaced occurrences
+        std::vector<size_t> idxs = {0, pos.size() - 1};
+        for (size_t b : {size_t(1), size_t(254), size_t(255), size_t(256), size_t(257),
+                         size_t(511), size_t(512), size_t(513)}) {
+            if (b < pos.size()) idxs.push_back(b);
+        }
         size_t step = std::max<size_t>(1, pos.size() / 64);
-        for (size_t idx = 0; idx < pos.size(); idx += step) {
+        for (size_t idx = 0; idx < pos.size(); idx += step) idxs.push_back(idx);
+        for (size_t idx : idxs) {
             CHECK(plain.select(idx + 1, val) == pos[idx]);
             CHECK(comp.select(idx + 1, val) == pos[idx]);
+            CHECK(plain_loaded.select(idx + 1, val) == pos[idx]);
+            CHECK(comp_loaded.select(idx + 1, val) == pos[idx]);
         }
-        CHECK(plain.select(pos.size(), val) == pos.back());
-        CHECK(comp.select(pos.size(), val) == pos.back());
     }
 }
 
@@ -393,15 +421,15 @@ void test_multi_superblock_select() {
     constexpr size_t N = 200000; // > 3 superblocks at S_SIZE = 65536
     std::mt19937_64 rng(0xcafebabeULL);
 
-    // 1. Uniform across 3+ superblocks
+    // 1. Uniform 1-byte across 3+ superblocks
     {
         std::vector<uint64_t> v(N);
         std::uniform_int_distribution<uint64_t> dist(1, 255);
         for (auto& x : v) x = dist(rng);
-        test_multi_superblock_select_impl(v, "multi-sb uniform");
+        test_multi_superblock_select_impl(v, {0, 1, 2, 3, 42, 200, 1000}, "multi-sb uniform 1-byte");
     }
 
-    // 2. Heavily skewed/clustered (forces both forward and backward exponential brackets)
+    // 2. Heavily skewed/clustered 1-byte (exact multiples of 256, sb boundaries, huge gaps)
     {
         std::vector<uint64_t> v(N, 42);
         for (size_t i = 0; i < 4000; ++i) v[i] = 1;            // front-loaded
@@ -411,7 +439,33 @@ void test_multi_superblock_select() {
         v[N / 2] = 2;                                          // single outlier far away
         v[10] = 3;                                             // single outlier at start
         for (size_t i = 0; i < N; i += 777) v[i] = 200;        // sparse uniform across all sbs
-        test_multi_superblock_select_impl(v, "multi-sb clustered");
+        for (size_t i = 0; i < 256; ++i) v[63488 + i] = 77;    // exact multiple of 256 in block 31 of sb 0
+        for (size_t i = 0; i < 257; ++i) v[130000 + i] = 78;   // 257 occurrences crossing sb 1->2
+        test_multi_superblock_select_impl(v, {0, 1, 2, 3, 42, 77, 78, 200, 1000}, "multi-sb clustered");
+    }
+
+    // 3. Multi-byte (2-byte and 4-byte) exercising select_in_range (same-block & multi-block) and compressed modes
+    {
+        std::vector<uint64_t> v(N);
+        std::uniform_int_distribution<uint64_t> dist(1, 50000);
+        for (auto& x : v) x = dist(rng);
+        for (size_t i = 0; i < 10000; ++i) v[i * 19] = 0x1234;           // dense (> B_SIZE)
+        for (size_t i = 0; i < 256; ++i) v[500 + i * 500] = 0x1235;      // exact 256 occurrences
+        for (size_t i = 0; i < 3000; ++i) v[65536 + i] = 0x0500 + (i % 3); // TOP3/CONST compressed blocks
+        for (size_t i = 0; i < 4096; ++i) v[131072 + i] = 0x0600 + (i / 64); // SOARLE compressed blocks
+        test_multi_superblock_select_impl(
+            v, {0, 1, 0x1234, 0x1235, 0x0500, 0x0501, 0x0502, 0x0600, 0x0610, 49999, 60000},
+            "multi-sb 2-byte mixed");
+    }
+    {
+        std::vector<uint64_t> v(N);
+        std::uniform_int_distribution<uint64_t> dist(1, 100000000ULL);
+        for (auto& x : v) x = dist(rng);
+        for (size_t i = 0; i < 5000; ++i) v[i * 37] = 0x01020304ULL;     // dense 4-byte
+        for (size_t i = 0; i < 10; ++i) v[100 + i * 10000] = 0x01020305ULL; // sparse 4-byte (select_in_range fast path)
+        test_multi_superblock_select_impl(
+            v, {0, v[0], v[N / 2], v[N - 1], 0x01020304ULL, 0x01020305ULL, 0x01020306ULL},
+            "multi-sb 4-byte");
     }
 }
 

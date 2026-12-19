@@ -232,6 +232,8 @@ public:
                     step <<= 1;
                 }
                 high_sb = std::min(num_sb - 1, low_sb + step - 1);
+                sb = low_sb;
+                ++low_sb;
             } else {
                 high_sb = est;
                 size_t step = 1;
@@ -241,8 +243,8 @@ public:
                 }
                 low_sb = (high_sb > step) ? (high_sb - step) : 0;
                 --high_sb;
+                sb = low_sb;
             }
-            sb = low_sb;
             while (low_sb <= high_sb) {
                 size_t mid = low_sb + (high_sb - low_sb) / 2;
                 if (superblocks[mid].count[c] <= k) {
@@ -266,7 +268,7 @@ public:
         size_t b = start_b;
         const size_t num_blk = end_b - start_b;
         if (num_blk > 1 && sb_total > 0) {
-            size_t est = start_b + static_cast<size_t>((static_cast<uint64_t>(k_rel) * num_blk) / sb_total);
+            size_t est = start_b + static_cast<size_t>((k_rel * static_cast<uint32_t>(num_blk)) / sb_total);
             if (est >= end_b) est = end_b - 1;
             size_t low_b, high_b;
             if (blocks[est].count[c] <= k_rel) {
@@ -277,6 +279,8 @@ public:
                     step <<= 1;
                 }
                 high_b = std::min(end_b - 1, low_b + step - 1);
+                b = low_b;
+                ++low_b;
             } else {
                 high_b = est;
                 size_t step = 1;
@@ -286,8 +290,8 @@ public:
                 }
                 low_b = (high_b > start_b + step) ? (high_b - step) : start_b;
                 --high_b;
+                b = low_b;
             }
-            b = low_b;
             while (low_b <= high_b) {
                 size_t mid = low_b + (high_b - low_b) / 2;
                 if (blocks[mid].count[c] <= k_rel) {
@@ -300,11 +304,31 @@ public:
             }
         }
 
-        uint32_t rem = k_rel - blocks[b].count[c];
-        size_t pos = b * B_SIZE;
-        size_t limit = std::min(pos + B_SIZE, n);
-        size_t off = simd::select_bytes(data.data() + pos, limit - pos, c, rem);
-        return (pos + off < limit) ? (pos + off) : n;
+        const uint32_t cur_cnt = blocks[b].count[c];
+        const uint32_t next_cnt = (b + 1 < end_b)
+            ? static_cast<uint32_t>(blocks[b + 1].count[c])
+            : sb_total;
+        const uint32_t rem = k_rel - cur_cnt;
+        const uint32_t blk_cnt = next_cnt - cur_cnt;
+        const size_t pos = b * B_SIZE;
+        const size_t b_len = std::min(B_SIZE, n - pos);
+        const size_t off = (rem * 2 < blk_cnt)
+            ? simd::select_bytes(data.data() + pos, b_len, c, rem)
+            : simd::select_bytes_backward(data.data() + pos, b_len, c, blk_cnt - 1 - rem);
+        return (off < b_len) ? (pos + off) : n;
+    }
+
+    // Find the k_occ-th (0-indexed) occurrence of c within [start, end), or n if none.
+    inline size_t select_in_range(uint8_t c, size_t start, size_t end, size_t k_occ) const {
+        if (__builtin_expect(start >= end || k_occ >= end - start, 0)) return n;
+        const size_t range_len = end - start;
+        if (range_len <= B_SIZE) {
+            const size_t off = simd::select_bytes(data.data() + start, range_len, c, static_cast<uint32_t>(k_occ));
+            return (off < range_len) ? (start + off) : n;
+        }
+        auto [rs, re] = rank_pair(c, start, end);
+        if (k_occ >= re - rs) return n;
+        return select(c, rs + k_occ);
     }
 
     inline uint32_t block_count(size_t b_idx, uint8_t c) const {
@@ -1238,6 +1262,28 @@ private:
         return plane_select_t<MODE_TOP7>(planes, code, rem);
     }
 
+    template <uint8_t MODE>
+    static BYTE_WM_ALWAYS_INLINE size_t plane_select_backward_t(const uint8_t* planes, uint8_t code, uint32_t rev_rem) {
+        const uint64_t m0 = (code & 1) ? 0ULL : ~0ULL;
+        const uint64_t m1 = (code & 2) ? 0ULL : ~0ULL;
+        const uint64_t m2 = (code & 4) ? 0ULL : ~0ULL;
+        for (size_t w = W64; w-- > 0;) {
+            uint64_t mask = plane_word_t<MODE>(planes, w, m0, m1, m2);
+            uint32_t pop = static_cast<uint32_t>(_mm_popcnt_u64(mask));
+            if (rev_rem < pop) {
+                return w * 64 + simd::select_in_word64(mask, pop - 1 - rev_rem);
+            }
+            rev_rem -= pop;
+        }
+        return B_SIZE;
+    }
+
+    static BYTE_WM_ALWAYS_INLINE size_t plane_select_backward(uint8_t mode, const uint8_t* planes, uint8_t code, uint32_t rev_rem) {
+        if (mode == MODE_TOP1) return plane_select_backward_t<MODE_TOP1>(planes, code, rev_rem);
+        if (mode == MODE_TOP3) return plane_select_backward_t<MODE_TOP3>(planes, code, rev_rem);
+        return plane_select_backward_t<MODE_TOP7>(planes, code, rev_rem);
+    }
+
     static BYTE_WM_ALWAYS_INLINE int find_in_palette(const uint8_t* pal, uint8_t num_pal, uint8_t c) {
         __m128i pv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pal));
         __m128i tv = _mm_set1_epi8(static_cast<char>(c));
@@ -1954,32 +2000,35 @@ public:
 
         // Interpolation + exponential bracket + binary search over superblocks
         size_t sb = 0;
+        const size_t stride = sigma;
         if (num_sb > 1) {
             size_t est = static_cast<size_t>((static_cast<uint64_t>(k) * num_sb) / total_c);
             if (est >= num_sb) est = num_sb - 1;
             size_t low_sb, high_sb;
-            if (superblocks[est * sigma + c] <= k) {
+            if (superblocks[est * stride + c] <= k) {
                 low_sb = est;
                 size_t step = 1;
-                while (low_sb + step < num_sb && superblocks[(low_sb + step) * sigma + c] <= k) {
+                while (low_sb + step < num_sb && superblocks[(low_sb + step) * stride + c] <= k) {
                     low_sb += step;
                     step <<= 1;
                 }
                 high_sb = std::min(num_sb - 1, low_sb + step - 1);
+                sb = low_sb;
+                ++low_sb;
             } else {
                 high_sb = est;
                 size_t step = 1;
-                while (high_sb > step && superblocks[(high_sb - step) * sigma + c] > k) {
+                while (high_sb > step && superblocks[(high_sb - step) * stride + c] > k) {
                     high_sb -= step;
                     step <<= 1;
                 }
                 low_sb = (high_sb > step) ? (high_sb - step) : 0;
                 --high_sb;
+                sb = low_sb;
             }
-            sb = low_sb;
             while (low_sb <= high_sb) {
                 size_t mid = low_sb + (high_sb - low_sb) / 2;
-                if (superblocks[mid * sigma + c] <= k) {
+                if (superblocks[mid * stride + c] <= k) {
                     sb = mid;
                     low_sb = mid + 1;
                 } else {
@@ -1992,39 +2041,41 @@ public:
         const size_t start_b = sb * (S_SIZE / B_SIZE);
         const size_t num_b = (n + B_SIZE - 1) / B_SIZE;
         const size_t end_b = std::min((sb + 1) * (S_SIZE / B_SIZE), num_b);
-        const uint32_t sb_base = superblocks[sb * sigma + c];
-        const uint32_t sb_total = superblocks[(sb + 1) * sigma + c] - sb_base;
+        const uint32_t sb_base = superblocks[sb * stride + c];
+        const uint32_t sb_total = superblocks[(sb + 1) * stride + c] - sb_base;
         const uint32_t k_rel = static_cast<uint32_t>(k - sb_base);
 
         // Interpolation + exponential bracket + binary search over blocks within superblock
         size_t b = start_b;
         const size_t num_blk = end_b - start_b;
         if (num_blk > 1 && sb_total > 0) {
-            size_t est = start_b + static_cast<size_t>((static_cast<uint64_t>(k_rel) * num_blk) / sb_total);
+            size_t est = start_b + static_cast<size_t>((k_rel * static_cast<uint32_t>(num_blk)) / sb_total);
             if (est >= end_b) est = end_b - 1;
             size_t low_b, high_b;
-            if (blocks[est * sigma + c] <= k_rel) {
+            if (blocks[est * stride + c] <= k_rel) {
                 low_b = est;
                 size_t step = 1;
-                while (low_b + step < end_b && blocks[(low_b + step) * sigma + c] <= k_rel) {
+                while (low_b + step < end_b && blocks[(low_b + step) * stride + c] <= k_rel) {
                     low_b += step;
                     step <<= 1;
                 }
                 high_b = std::min(end_b - 1, low_b + step - 1);
+                b = low_b;
+                ++low_b;
             } else {
                 high_b = est;
                 size_t step = 1;
-                while (high_b > start_b + step && blocks[(high_b - step) * sigma + c] > k_rel) {
+                while (high_b > start_b + step && blocks[(high_b - step) * stride + c] > k_rel) {
                     high_b -= step;
                     step <<= 1;
                 }
                 low_b = (high_b > start_b + step) ? (high_b - step) : start_b;
                 --high_b;
+                b = low_b;
             }
-            b = low_b;
             while (low_b <= high_b) {
                 size_t mid = low_b + (high_b - low_b) / 2;
-                if (blocks[mid * sigma + c] <= k_rel) {
+                if (blocks[mid * stride + c] <= k_rel) {
                     b = mid;
                     low_b = mid + 1;
                 } else {
@@ -2034,7 +2085,12 @@ public:
             }
         }
 
-        uint32_t rem = k_rel - blocks[b * sigma + c];
+        const uint32_t cur_cnt = blocks[b * stride + c];
+        const uint32_t next_cnt = (b + 1 < end_b)
+            ? static_cast<uint32_t>(blocks[(b + 1) * stride + c])
+            : sb_total;
+        const uint32_t rem = k_rel - cur_cnt;
+        const uint32_t blk_cnt = next_cnt - cur_cnt;
         const size_t base_pos = b * B_SIZE;
         const size_t b_len = std::min(B_SIZE, n - base_pos);
         const uint8_t mode = block_mode(b);
@@ -2044,7 +2100,9 @@ public:
             return (p[0] == c && rem < b_len) ? (base_pos + rem) : n;
         }
         if (mode == MODE_RAW) {
-            size_t off = select_bytes(p, b_len, c, rem);
+            const size_t off = (rem * 2 < blk_cnt)
+                ? select_bytes(p, b_len, c, rem)
+                : simd::select_bytes_backward(p, b_len, c, blk_cnt - 1 - rem);
             return (off < b_len) ? (base_pos + off) : n;
         }
         if (mode <= MODE_TOP7) {
@@ -2053,15 +2111,21 @@ public:
             const uint8_t* planes = p + num_pal;
             for (uint8_t code = 0; code < num_pal; ++code) {
                 if (p[code] == c) {
-                    size_t off = plane_select(mode, planes, code, rem);
+                    const size_t off = (rem * 2 < blk_cnt)
+                        ? plane_select(mode, planes, code, rem)
+                        : plane_select_backward(mode, planes, code, blk_cnt - 1 - rem);
                     return (off < B_SIZE) ? (base_pos + off) : n;
                 }
             }
             const uint8_t* exc_hdr = planes + static_cast<size_t>(mode) * PLANE_BYTES;
             const size_t exc_len = load_u16(exc_hdr);
-            size_t exc_idx = select_bytes(exc_hdr + 2, exc_len, c, rem);
+            const size_t exc_idx = (rem * 2 < blk_cnt)
+                ? select_bytes(exc_hdr + 2, exc_len, c, rem)
+                : simd::select_bytes_backward(exc_hdr + 2, exc_len, c, blk_cnt - 1 - rem);
             if (exc_idx >= exc_len) return n;
-            size_t off = plane_select(mode, planes, esc_code, static_cast<uint32_t>(exc_idx));
+            const size_t off = (exc_idx * 2 < exc_len)
+                ? plane_select(mode, planes, esc_code, static_cast<uint32_t>(exc_idx))
+                : plane_select_backward(mode, planes, esc_code, static_cast<uint32_t>(exc_len - 1 - exc_idx));
             return (off < B_SIZE) ? (base_pos + off) : n;
         }
         // MODE_SOARLE (SoA-RLE)
@@ -2069,6 +2133,70 @@ public:
         const uint8_t* ends = p + 2;
         const uint8_t* vals = ends + static_cast<size_t>(R) * 2;
         return simd::soarle_select_runs(ends, vals, R, c, rem, base_pos, n);
+    }
+
+    // Find the k_occ-th (0-indexed) occurrence of c within [start, end), or n if none.
+    inline size_t select_in_range(uint8_t c, size_t start, size_t end, size_t k_occ) const {
+        if (__builtin_expect(n == 0 || c >= sigma || start >= end || k_occ >= end - start, 0)) return n;
+        const size_t b_s = start / B_SIZE;
+        const size_t b_e = (end - 1) / B_SIZE;
+        if (b_s == b_e) {
+            const size_t base_pos = b_s * B_SIZE;
+            const size_t s = start - base_pos;
+            const size_t e = end - base_pos;
+            const uint8_t mode = block_mode(b_s);
+            const uint8_t* p = block_begin(b_s);
+            if (mode == MODE_CONST) {
+                return (p[0] == c && k_occ < (e - s)) ? (start + k_occ) : n;
+            }
+            if (mode == MODE_RAW) {
+                const size_t off = select_bytes(p + s, e - s, c, static_cast<uint32_t>(k_occ));
+                return (off < (e - s)) ? (start + off) : n;
+            }
+            if (mode <= MODE_TOP7) {
+                const uint8_t num_pal = static_cast<uint8_t>((1U << mode) - 1U);
+                const uint8_t esc_code = num_pal;
+                const uint8_t* planes = p + num_pal;
+                int code = find_in_palette(p, num_pal, c);
+                if (code >= 0) {
+                    const uint32_t k_pre = (s == 0) ? 0U : plane_count_slice(mode, planes, 0, s, static_cast<uint8_t>(code));
+                    const size_t off = plane_select(mode, planes, static_cast<uint8_t>(code), k_pre + static_cast<uint32_t>(k_occ));
+                    return (off < e) ? (base_pos + off) : n;
+                }
+                const uint8_t* exc_hdr = planes + static_cast<size_t>(mode) * PLANE_BYTES;
+                const size_t exc_len = load_u16(exc_hdr);
+                if (exc_len == 0) return n;
+                const uint32_t k_pre = (s == 0) ? 0U : plane_count_slice(mode, planes, 0, s, esc_code);
+                const uint32_t k_mid = plane_count_slice(mode, planes, s, e, esc_code);
+                if (k_occ >= k_mid) return n;
+                const size_t exc_off = select_bytes(exc_hdr + 2 + k_pre, k_mid, c, static_cast<uint32_t>(k_occ));
+                if (exc_off >= k_mid) return n;
+                const size_t off = plane_select(mode, planes, esc_code, k_pre + static_cast<uint32_t>(exc_off));
+                return (off < e) ? (base_pos + off) : n;
+            }
+            // MODE_SOARLE (SoA-RLE)
+            const uint16_t R = load_u16(p);
+            const uint8_t* ends = p + 2;
+            const uint8_t* vals = ends + static_cast<size_t>(R) * 2;
+            uint16_t r = (s == 0) ? 0 : soarle_find_run(ends, R, static_cast<uint16_t>(s));
+            uint32_t rem = static_cast<uint32_t>(k_occ);
+            uint16_t prev = static_cast<uint16_t>(s);
+            for (; r < R; ++r) {
+                const uint16_t run_end = load_u16(ends + static_cast<size_t>(r) * 2);
+                const uint16_t clipped_end = (run_end < e) ? run_end : static_cast<uint16_t>(e);
+                if (vals[r] == c) {
+                    const uint32_t run_len = static_cast<uint32_t>(clipped_end - prev);
+                    if (rem < run_len) return base_pos + prev + rem;
+                    rem -= run_len;
+                }
+                if (run_end >= e) break;
+                prev = run_end;
+            }
+            return n;
+        }
+        auto [rs, re] = rank_pair(c, start, end);
+        if (k_occ >= re - rs) return n;
+        return select(c, rs + k_occ);
     }
 
     inline uint32_t simd_scan_min_ge(size_t l, size_t r, uint8_t min_target) const {

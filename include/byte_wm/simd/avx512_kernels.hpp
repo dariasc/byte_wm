@@ -209,6 +209,30 @@ static BYTE_WM_SIMD_INLINE size_t select_bytes(const uint8_t* ptr, size_t len, u
     return len;
 }
 
+static BYTE_WM_SIMD_INLINE size_t select_bytes_backward(const uint8_t* ptr, size_t len, uint8_t c, uint32_t rev_rem) {
+    const __m512i tgt = _mm512_set1_epi8(static_cast<char>(c));
+    size_t end = len;
+    while (end >= 64) {
+        end -= 64;
+        __mmask64 mask = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(ptr + end), tgt);
+        uint32_t pop = static_cast<uint32_t>(_mm_popcnt_u64(mask));
+        if (rev_rem < pop) {
+            return end + select_in_word64(mask, pop - 1 - rev_rem);
+        }
+        rev_rem -= pop;
+    }
+    if (end > 0) {
+        __mmask64 valid = tail_mask64(end);
+        __m512i v = _mm512_maskz_loadu_epi8(valid, ptr);
+        __mmask64 mask = _mm512_mask_cmpeq_epi8_mask(valid, v, tgt);
+        uint32_t pop = static_cast<uint32_t>(_mm_popcnt_u64(mask));
+        if (rev_rem < pop) {
+            return select_in_word64(mask, pop - 1 - rev_rem);
+        }
+    }
+    return len;
+}
+
 static BYTE_WM_SIMD_INLINE uint32_t finish_min_ge(__m512i min_acc, bool found_255) {
     __m256i m256 = _mm256_min_epu8(_mm512_castsi512_si256(min_acc), _mm512_extracti64x4_epi64(min_acc, 1));
     __m128i m128 = _mm_min_epu8(_mm256_castsi256_si128(m256), _mm256_extracti128_si256(m256, 1));

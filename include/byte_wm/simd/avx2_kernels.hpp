@@ -215,6 +215,29 @@ static BYTE_WM_SIMD_INLINE size_t select_bytes(const uint8_t* ptr, size_t len, u
     return len;
 }
 
+static BYTE_WM_SIMD_INLINE size_t select_bytes_backward(const uint8_t* ptr, size_t len, uint8_t c, uint32_t rev_rem) {
+    const __m256i tgt = _mm256_set1_epi8(static_cast<char>(c));
+    size_t end = len;
+    while (end >= 32) {
+        end -= 32;
+        __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + end));
+        uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, tgt)));
+        uint32_t pop = _mm_popcnt_u32(mask);
+        if (rev_rem < pop) {
+            return end + __builtin_ctz(_pdep_u32(1U << (pop - 1 - rev_rem), mask));
+        }
+        rev_rem -= pop;
+    }
+    while (end > 0) {
+        --end;
+        if (ptr[end] == c) {
+            if (rev_rem == 0) return end;
+            rev_rem--;
+        }
+    }
+    return len;
+}
+
 static BYTE_WM_SIMD_INLINE __m256i filter_ge_u8(__m256i chunk, __m256i tgt, __m256i all_ff) {
     __m256i ge = _mm256_cmpeq_epi8(_mm256_max_epu8(chunk, tgt), chunk);
     return _mm256_blendv_epi8(all_ff, chunk, ge);

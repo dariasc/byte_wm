@@ -239,29 +239,35 @@ public:
 
     // Select: 1-indexed occurrence k of val
     inline size_type select(size_type k_1indexed, value_type val) const {
-        if (__builtin_expect(k_1indexed == 0 || val > max_val, 0)) return n;
-        size_type k_occ = k_1indexed - 1;
+        if (__builtin_expect(k_1indexed == 0 || val > max_val || n == 0, 0)) return n;
+        const size_type k_occ = k_1indexed - 1;
 
-        size_type start = 0;
-        size_type end = n;
+        const uint8_t b0 = (val >> ((k_byte - 1) * 8)) & 0xFF;
+        size_type start = byte_levels[0].C[b0];
+        size_type end = byte_levels[0].C[b0 + 1];
+        if (__builtin_expect(k_occ >= end - start, 0)) return n;
 
-        for (int l = 0; l < k_byte; ++l) {
-            uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            uint64_t base_c = byte_levels[l].C[byte];
-            const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
-            uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
+        if (k_byte == 1) {
+            return byte_levels[0].index.select(b0, k_occ);
+        }
+
+        for (int l = 1; l < k_byte - 1; ++l) {
+            const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
+            const uint64_t base_c = byte_levels[l].C[byte];
+            const auto* next_idx = &byte_levels[l + 1].index;
+            const uint8_t next_b = (val >> ((k_byte - 2 - l) * 8)) & 0xFF;
             auto [rs, re] = byte_levels[l].index.rank_pair_prefetch_next(byte, start, end, next_idx, next_b, base_c);
             start = base_c + rs;
             end = base_c + re;
+            if (__builtin_expect(k_occ >= end - start, 0)) return n;
         }
 
-        size_type count = (end >= start) ? (end - start) : 0;
-        if (k_occ >= count) return n;
+        const uint8_t b_last = val & 0xFF;
+        size_type idx = byte_levels[k_byte - 1].index.select_in_range(b_last, start, end, k_occ);
+        if (__builtin_expect(idx >= end, 0)) return n;
 
-        size_type idx = start + k_occ;
-
-        for (int l = k_byte - 1; l >= 0; --l) {
-            uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
+        for (int l = k_byte - 2; l >= 0; --l) {
+            const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
             idx = byte_levels[l].index.select(byte, idx - byte_levels[l].C[byte]);
         }
         return idx;
