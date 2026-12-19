@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       base_ref:
-        description: 'Base git ref to compare against'
+        description: 'Base git ref to compare against (or "none" to skip base)'
         required: false
         default: 'HEAD~1'
       dataset:
@@ -75,7 +75,9 @@ jobs:
           HEAD_SHA="$(git rev-parse --verify "HEAD^{commit}")"
           HAS_BASE="false"
           BASE_SHA=""
-          if BASE_SHA="$(git rev-parse --verify "${BASE_REF}^{commit}" 2>/dev/null)"; then
+          if [[ "$BASE_REF" == "none" ]]; then
+            echo "Skipping base benchmark (base_ref=none)."
+          elif BASE_SHA="$(git rev-parse --verify "${BASE_REF}^{commit}" 2>/dev/null)"; then
             HAS_BASE="true"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "$BASE_REF" != "HEAD~1" ]]; then
             echo "::error::Could not resolve base_ref: $BASE_REF"
