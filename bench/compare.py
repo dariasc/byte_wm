@@ -90,13 +90,19 @@ def render_markdown(
     raw_txt: str,
     base_label: str,
     head_label: str,
+    dataset: str,
     alpha: float,
     threshold_pct: float,
 ) -> str:
     regs, imps = find_significant(diff, alpha, threshold_pct)
     geomean = next((e for e in diff if e["name"] == "OVERALL_GEOMEAN"), None)
 
-    title = f"## Benchmark Comparison (`{base_label}` -> `{head_label}`)" if base_label and head_label else "## Benchmark Comparison"
+    ds_suffix = f", `{dataset}`" if dataset and dataset != "uniform" else ""
+    title = (
+        f"## Benchmark Comparison (`{base_label}` -> `{head_label}`{ds_suffix})"
+        if base_label and head_label
+        else f"## Benchmark Comparison{f' (`{dataset}`)' if dataset and dataset != 'uniform' else ''}"
+    )
     parts = []
     if geomean:
         parts.append(f"Geomean: `{geomean['measurements'][0]['time'] * 100:+.2f}%`")
@@ -158,7 +164,7 @@ def render_sdsl_section(head_json: Path, sdsl_json: Path) -> str:
     cols = sorted(wm_map.keys(), key=lambda rs: (simd_order.get(rs[1], 9), rank_order.get(rs[0], 9), rs))
     col_labels = [f"{'Comp' if r == 'Compressed' else r} ({s})" for r, s in cols]
 
-    lines = ["## vs `sdsl::wm_int`", ""]
+    lines = ["### vs `sdsl::wm_int`", ""]
 
     # Space table
     ranks = sorted({r for r, _ in cols}, key=lambda r: rank_order.get(r, 9))
@@ -190,7 +196,7 @@ def render_sdsl_section(head_json: Path, sdsl_json: Path) -> str:
         if not ops:
             continue
         lines += [
-            f"### {regime} (ns, speedup vs `sdsl::wm_int`)",
+            f"#### {regime} (ns, speedup vs `sdsl::wm_int`)",
             "",
             "| Op | `sdsl::wm_int` | " + " | ".join(col_labels) + " |",
             "|---|---:|" + "---:|" * len(cols),
@@ -234,9 +240,12 @@ def main() -> int:
     ap.add_argument("--gbench-compare", type=Path, help="Path to google/benchmark/tools/compare.py")
     ap.add_argument("--base-label", default="base")
     ap.add_argument("--head-label", default="head")
+    ap.add_argument("--dataset", default="uniform")
     ap.add_argument("--alpha", type=float, default=0.01)
     ap.add_argument("--threshold", type=float, default=5.0, help="Percent change threshold")
     ap.add_argument("--out-dir", type=Path, default=Path("."))
+    ap.add_argument("--summary-out", type=Path, help="Markdown summary path (default: <out-dir>/bench_summary.md)")
+    ap.add_argument("--append-summary", action="store_true", help="Append to --summary-out with divider if non-empty")
     ap.add_argument("--step-summary", type=Path, help="Optional file to append Markdown summary to")
     ap.add_argument("--fail-on-regression", action="store_true")
     ap.add_argument("--check-only", type=Path, help="Gate on an existing bench_comparison.json and exit")
@@ -263,7 +272,15 @@ def main() -> int:
     sdsl_json = args.out_dir / "bench_results_sdsl.json"
     cmp_json = args.out_dir / "bench_comparison.json"
     cmp_txt = args.out_dir / "bench_compare.txt"
-    summary_md = args.out_dir / "bench_summary.md"
+    summary_md = args.summary_out or (args.out_dir / "bench_summary.md")
+
+    def write_md(path: Path, text: str, append: bool) -> None:
+        if append and path.is_file() and path.stat().st_size > 0:
+            with path.open("a", encoding="utf-8") as f:
+                f.write("\n---\n\n" + text)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
 
     if not merge_side(head_dir, head_json):
         raise SystemExit(f"ERROR: no gbench_*.json files under {head_dir}")
@@ -273,13 +290,13 @@ def main() -> int:
 
     has_base = bool(base_dir and base_dir.is_dir() and merge_side(base_dir, base_json))
     if not has_base:
-        md = f"## Benchmark (`{args.head_label}`)\n\nHead-only run (no base commit).\n"
+        ds_suffix = f", `{args.dataset}`" if args.dataset and args.dataset != "uniform" else ""
+        md = f"## Benchmark (`{args.head_label}`{ds_suffix})\n\nHead-only run (no base commit).\n"
         if sdsl_md:
             md += "\n" + sdsl_md
-        summary_md.write_text(md, encoding="utf-8")
+        write_md(summary_md, md, args.append_summary)
         if args.step_summary:
-            with args.step_summary.open("a", encoding="utf-8") as f:
-                f.write(md)
+            write_md(args.step_summary, md, True)
         return 0
 
     gbench_compare = find_gbench_compare(args.gbench_compare)
@@ -304,13 +321,12 @@ def main() -> int:
     cmp_txt.write_text(res.stdout, encoding="utf-8")
 
     diff = json.loads(cmp_json.read_text(encoding="utf-8"))
-    md = render_markdown(diff, res.stdout, args.base_label, args.head_label, args.alpha, args.threshold)
+    md = render_markdown(diff, res.stdout, args.base_label, args.head_label, args.dataset, args.alpha, args.threshold)
     if sdsl_md:
         md += "\n" + sdsl_md
-    summary_md.write_text(md, encoding="utf-8")
+    write_md(summary_md, md, args.append_summary)
     if args.step_summary:
-        with args.step_summary.open("a", encoding="utf-8") as f:
-            f.write(md)
+        write_md(args.step_summary, md, True)
 
     regs, imps = find_significant(diff, args.alpha, args.threshold)
     print(f"Regressions: {len(regs)}, Improvements: {len(imps)} (p < {args.alpha:g}, |delta| >= {args.threshold:g}%)")

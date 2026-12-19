@@ -14,15 +14,26 @@ on:
         description: 'Base git ref to compare against'
         required: false
         default: 'HEAD~1'
+      dataset:
+        description: 'Dataset (wdbench_* expects ~/byte_wm_ci/data/<dataset>.u32 on VM)'
+        required: false
+        type: choice
+        default: 'uniform'
+        options:
+          - uniform
+          - wdbench_s
+          - wdbench_p
+          - wdbench_o
+          - all
       benchmark_filter:
-        description: 'Google Benchmark regex filter'
+        description: 'Google Benchmark regex filter (use Cold for faster runs)'
         required: false
         default: '-sweep_bsize'
       include_sdsl:
         description: 'Run sdsl::wm_int baseline'
         required: false
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: azure-bench-vm
@@ -35,12 +46,13 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
 
     env:
       BASE_REF: ${{ inputs.base_ref || 'HEAD~1' }}
+      DATASET: ${{ inputs.dataset || 'uniform' }}
       BENCHMARK_FILTER: ${{ inputs.benchmark_filter || '-sweep_bsize' }}
-      INCLUDE_SDSL: ${{ github.event_name == 'push' && 'true' || (inputs.include_sdsl == true && 'true' || 'false') }}
+      INCLUDE_SDSL: ${{ inputs.include_sdsl == true && 'true' || 'false' }}
       SIMD_BACKENDS: 'avx512 avx2 sse4'
       COLD_N: '50000000'
       ROUNDS: '3'
@@ -139,6 +151,7 @@ jobs:
           ssh -o StrictHostKeyChecking=accept-new \
             "${{ vars.VM_USER }}@${{ vars.TAILSCALE_VM_HOST }}" \
             "HAS_BASE=$(printf '%q' "$HAS_BASE") \
+             DATASET=$(printf '%q' "$DATASET") \
              INCLUDE_SDSL=$(printf '%q' "$INCLUDE_SDSL") \
              SIMD_BACKENDS=$(printf '%q' "$SIMD_BACKENDS") \
              BENCHMARK_FILTER=$(printf '%q' "$BENCHMARK_FILTER") \
@@ -151,10 +164,21 @@ jobs:
 
           ROOT_DIR="$HOME/byte_wm_ci"
           OUT_DIR="$ROOT_DIR/out"
+          if [[ "$DATASET" == "all" ]]; then
+            DATASETS="uniform wdbench_s wdbench_p wdbench_o"
+          else
+            DATASETS="$DATASET"
+          fi
+
+          for ds in $DATASETS; do
+            if [[ "$ds" != "uniform" && ! -f "$ROOT_DIR/data/${ds}.u32" ]]; then
+              echo "ERROR: dataset file not found on VM: $ROOT_DIR/data/${ds}.u32" >&2
+              exit 1
+            fi
+          done
+
           rm -rf "$OUT_DIR"
-          mkdir -p "$OUT_DIR/head"
-          [[ "$HAS_BASE" == "true" ]] && mkdir -p "$OUT_DIR/base"
-          [[ "$INCLUDE_SDSL" == "true" ]] && mkdir -p "$OUT_DIR/sdsl"
+          mkdir -p "$OUT_DIR"
 
           {
             echo "=== Date ==="; date -u
@@ -189,16 +213,20 @@ jobs:
           PIN_CORE="${PIN_CORE:-1}"
 
           run_one() {
-            local side="$1" backend="$2" round="$3"
+            local ds="$1" data_file="$2" side="$3" backend="$4" round="$5"
             local bin="$ROOT_DIR/build_${side}/gbench_byte_wm_${backend}"
-            local round_dir="$OUT_DIR/${side}/round_${round}"
+            local round_dir="$OUT_DIR/${ds}/${side}/round_${round}"
+            local ds_tag="Uniform"
+            [[ "$ds" != "uniform" ]] && ds_tag="$ds"
             if [[ ! -x "$bin" ]]; then
               echo "Skipping missing binary: $bin"
               return 0
             fi
             mkdir -p "$round_dir"
-            echo "[round ${round}/${ROUNDS}] ${side}/${backend}"
+            echo "[${ds} round ${round}/${ROUNDS}] ${side}/${backend}"
             BYTE_WM_COLD_N="$COLD_N" \
+              BYTE_WM_DATASET="$ds_tag" \
+              BYTE_WM_DATA_FILE="$data_file" \
               taskset -c "$PIN_CORE" \
               setarch "$(uname -m)" -R \
               "$bin" \
@@ -210,16 +238,20 @@ jobs:
           }
 
           run_sdsl() {
-            local round="$1"
+            local ds="$1" data_file="$2" round="$3"
             local bin="$ROOT_DIR/build_head/gbench_sdsl"
-            local round_dir="$OUT_DIR/sdsl/round_${round}"
+            local round_dir="$OUT_DIR/${ds}/sdsl/round_${round}"
+            local ds_tag="Uniform"
+            [[ "$ds" != "uniform" ]] && ds_tag="$ds"
             if [[ ! -x "$bin" ]]; then
               echo "Skipping missing binary: $bin"
               return 0
             fi
             mkdir -p "$round_dir"
-            echo "[round ${round}/${ROUNDS}] sdsl"
+            echo "[${ds} round ${round}/${ROUNDS}] sdsl"
             BYTE_WM_COLD_N="$COLD_N" \
+              BYTE_WM_DATASET="$ds_tag" \
+              BYTE_WM_DATA_FILE="$data_file" \
               taskset -c "$PIN_CORE" \
               setarch "$(uname -m)" -R \
               "$bin" \
@@ -230,23 +262,27 @@ jobs:
                 --benchmark_out="$round_dir/gbench_sdsl.json"
           }
 
-          for round in $(seq 1 "$ROUNDS"); do
-            for backend in $SIMD_BACKENDS; do
-              if [[ "$HAS_BASE" == "true" ]]; then
-                if (( round % 2 == 1 )); then
-                  run_one base "$backend" "$round"
-                  run_one head "$backend" "$round"
+          for ds in $DATASETS; do
+            data_file=""
+            [[ "$ds" != "uniform" ]] && data_file="$ROOT_DIR/data/${ds}.u32"
+            for round in $(seq 1 "$ROUNDS"); do
+              for backend in $SIMD_BACKENDS; do
+                if [[ "$HAS_BASE" == "true" ]]; then
+                  if (( round % 2 == 1 )); then
+                    run_one "$ds" "$data_file" base "$backend" "$round"
+                    run_one "$ds" "$data_file" head "$backend" "$round"
+                  else
+                    run_one "$ds" "$data_file" head "$backend" "$round"
+                    run_one "$ds" "$data_file" base "$backend" "$round"
+                  fi
                 else
-                  run_one head "$backend" "$round"
-                  run_one base "$backend" "$round"
+                  run_one "$ds" "$data_file" head "$backend" "$round"
                 fi
-              else
-                run_one head "$backend" "$round"
+              done
+              if [[ "$INCLUDE_SDSL" == "true" ]]; then
+                run_sdsl "$ds" "$data_file" "$round"
               fi
             done
-            if [[ "$INCLUDE_SDSL" == "true" ]]; then
-              run_sdsl "$round"
-            fi
           done
           EOF
 
@@ -277,14 +313,26 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq python3-scipy python3-numpy
             git clone --quiet --depth 1 --branch v1.9.1 https://github.com/google/benchmark.git /tmp/gbench-tools
           fi
-          python3 bench/compare.py \
-            --bench-out bench_out \
-            --gbench-compare /tmp/gbench-tools/tools/compare.py \
-            --base-label "${BASE_SHA:0:7}" \
-            --head-label "${HEAD_SHA:0:7}" \
-            --alpha "$UTEST_ALPHA" \
-            --threshold "$REGRESSION_THRESHOLD_PCT" \
-            --step-summary "$GITHUB_STEP_SUMMARY"
+          if [[ "$DATASET" == "all" ]]; then
+            DATASETS="uniform wdbench_s wdbench_p wdbench_o"
+          else
+            DATASETS="$DATASET"
+          fi
+          rm -rf results bench_summary.md
+          for ds in $DATASETS; do
+            python3 bench/compare.py \
+              --bench-out "bench_out/${ds}" \
+              --gbench-compare /tmp/gbench-tools/tools/compare.py \
+              --base-label "${BASE_SHA:0:7}" \
+              --head-label "${HEAD_SHA:0:7}" \
+              --dataset "$ds" \
+              --alpha "$UTEST_ALPHA" \
+              --threshold "$REGRESSION_THRESHOLD_PCT" \
+              --out-dir "results/${ds}" \
+              --summary-out bench_summary.md \
+              --append-summary \
+              --step-summary "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Upload benchmark artifacts
         uses: actions/upload-artifact@v4
@@ -292,10 +340,6 @@ jobs:
           name: bench-results-${{ steps.refs.outputs.head_sha }}
           path: |
             bench_out/
-            bench_results.json
-            bench_results_base.json
-            bench_results_sdsl.json
-            bench_comparison.json
-            bench_compare.txt
+            results/
             bench_summary.md
           if-no-files-found: ignore

@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -60,13 +62,32 @@ void thrash_caches() {
     benchmark::ClobberMemory();
 }
 
-std::vector<uint64_t> generate_data(size_t n, int k_byte, Dist /*dist*/, uint64_t seed = 42) {
+std::vector<uint64_t> load_or_generate_data(size_t target_n, int k_byte, Dist /*dist*/, Regime regime, uint64_t seed = 42) {
+    if (const char* path = std::getenv("BYTE_WM_DATA_FILE"); path && *path) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            throw std::runtime_error(std::string("Failed to open BYTE_WM_DATA_FILE: ") + path);
+        }
+        const size_t total = static_cast<size_t>(ifs.tellg()) / sizeof(uint32_t);
+        if (total == 0) {
+            throw std::runtime_error(std::string("Empty BYTE_WM_DATA_FILE: ") + path);
+        }
+        const size_t count = (regime == Regime::Hot) ? std::min(target_n, total) : total;
+        const size_t start = (regime == Regime::Hot && total > count) ? (total - count) / 2 : 0;
+        ifs.seekg(static_cast<std::streamoff>(start * sizeof(uint32_t)));
+        std::vector<uint32_t> raw(count);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(count * sizeof(uint32_t)));
+        std::vector<uint64_t> data(count);
+        for (size_t i = 0; i < count; ++i) data[i] = raw[i];
+        return data;
+    }
+
     std::mt19937_64 rng(seed);
     const uint64_t max_v = (k_byte == 8) ? (1ULL << 60) : ((1ULL << (k_byte * 8)) - 1);
-    std::vector<uint64_t> data(n);
+    std::vector<uint64_t> data(target_n);
 
     std::uniform_int_distribution<uint64_t> val_dist(1, max_v);
-    for (size_t i = 0; i < n; ++i) data[i] = val_dist(rng);
+    for (size_t i = 0; i < target_n; ++i) data[i] = val_dist(rng);
     return data;
 }
 
@@ -96,9 +117,8 @@ const BuiltInstance<B_SIZE, ByteRank>& get_instance(Dist dist, Regime regime) {
     auto inst = std::make_unique<BuiltInstance<B_SIZE, ByteRank>>();
     inst->dist = dist;
     inst->regime = regime;
-    inst->n = regime_n(regime);
-
-    auto data = generate_data(inst->n, 4, dist);
+    auto data = load_or_generate_data(regime_n(regime), 4, dist, regime);
+    inst->n = data.size();
     inst->wm.build(data);
     inst->bytes_per_elem = static_cast<double>(inst->wm.size_in_bytes()) / static_cast<double>(inst->n);
 
@@ -299,64 +319,67 @@ void BM_backward_step(benchmark::State& state) {
     state.counters["bytes_per_elem"] = inst.bytes_per_elem;
 }
 
-// short: [64, 1024]  — strictly < 2 * B_SIZE (2048), raw SIMD/scalar scan only
-// long:  [16384, 65536] (clamped to n in Hot) — >> 2 * B_SIZE, exercises inner block/superblock metadata
-#define REG_SUITE(RANK_TAG, RANK_T, DIST_TAG, DIST_E, REGIME_TAG, REGIME_E)                                  \
-    BENCHMARK_TEMPLATE(BM_access, 2048, RANK_T, DIST_E, REGIME_E)                                            \
-        ->Name("access/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);                        \
-    BENCHMARK_TEMPLATE(BM_access_dep, 2048, RANK_T, DIST_E, REGIME_E)                                        \
-        ->Name("access_dep/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);                    \
-    BENCHMARK_TEMPLATE(BM_rank, 2048, RANK_T, DIST_E, REGIME_E)                                              \
-        ->Name("rank/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);                          \
-    BENCHMARK_TEMPLATE(BM_rank_dep, 2048, RANK_T, DIST_E, REGIME_E)                                          \
-        ->Name("rank_dep/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);                      \
-    BENCHMARK_TEMPLATE(BM_select, 2048, RANK_T, DIST_E, REGIME_E)                                            \
-        ->Name("select/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);                        \
-    BENCHMARK_TEMPLATE(BM_inverse_select, 2048, RANK_T, DIST_E, REGIME_E)                                    \
-        ->Name("inverse_select/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);                \
-    BENCHMARK_TEMPLATE(BM_range_min, 2048, RANK_T, DIST_E, REGIME_E, 64, 1024)                               \
-        ->Name("range_min_short/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);               \
-    BENCHMARK_TEMPLATE(BM_range_min, 2048, RANK_T, DIST_E, REGIME_E, 16384, 65536)                           \
-        ->Name("range_min_long/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);                \
-    BENCHMARK_TEMPLATE(BM_range_next, 2048, RANK_T, DIST_E, REGIME_E, 64, 1024)                              \
-        ->Name("range_next_short/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);              \
-    BENCHMARK_TEMPLATE(BM_range_next, 2048, RANK_T, DIST_E, REGIME_E, 16384, 65536)                          \
-        ->Name("range_next_long/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);               \
-    BENCHMARK_TEMPLATE(BM_backward_step, 2048, RANK_T, DIST_E, REGIME_E, 64, 1024)                           \
-        ->Name("backward_step_short/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME);           \
-    BENCHMARK_TEMPLATE(BM_backward_step, 2048, RANK_T, DIST_E, REGIME_E, 16384, 65536)                       \
-        ->Name("backward_step_long/" RANK_TAG "/" DIST_TAG "/" REGIME_TAG "/" BYTE_WM_SIMD_NAME)
+template <size_t B_SIZE, template <size_t, size_t> class ByteRank, Dist D, Regime R>
+void register_suite(const std::string& rank_tag, const std::string& dist_tag, const std::string& regime_tag) {
+    const std::string suffix = "/" + rank_tag + "/" + dist_tag + "/" + regime_tag + "/" + BYTE_WM_SIMD_NAME;
+    benchmark::RegisterBenchmark(("access" + suffix).c_str(), BM_access<B_SIZE, ByteRank, D, R>);
+    benchmark::RegisterBenchmark(("access_dep" + suffix).c_str(), BM_access_dep<B_SIZE, ByteRank, D, R>);
+    benchmark::RegisterBenchmark(("rank" + suffix).c_str(), BM_rank<B_SIZE, ByteRank, D, R>);
+    benchmark::RegisterBenchmark(("rank_dep" + suffix).c_str(), BM_rank_dep<B_SIZE, ByteRank, D, R>);
+    benchmark::RegisterBenchmark(("select" + suffix).c_str(), BM_select<B_SIZE, ByteRank, D, R>);
+    benchmark::RegisterBenchmark(("inverse_select" + suffix).c_str(), BM_inverse_select<B_SIZE, ByteRank, D, R>);
+    benchmark::RegisterBenchmark(("range_min_short" + suffix).c_str(), BM_range_min<B_SIZE, ByteRank, D, R, 64, 1024>);
+    benchmark::RegisterBenchmark(("range_min_long" + suffix).c_str(), BM_range_min<B_SIZE, ByteRank, D, R, 16384, 65536>);
+    benchmark::RegisterBenchmark(("range_next_short" + suffix).c_str(), BM_range_next<B_SIZE, ByteRank, D, R, 64, 1024>);
+    benchmark::RegisterBenchmark(("range_next_long" + suffix).c_str(), BM_range_next<B_SIZE, ByteRank, D, R, 16384, 65536>);
+    benchmark::RegisterBenchmark(("backward_step_short" + suffix).c_str(), BM_backward_step<B_SIZE, ByteRank, D, R, 64, 1024>);
+    benchmark::RegisterBenchmark(("backward_step_long" + suffix).c_str(), BM_backward_step<B_SIZE, ByteRank, D, R, 16384, 65536>);
+}
 
-// Uniform synthetic baseline in both Hot (L2) and Cold (DRAM).
-// Skewed / run-heavy workloads will be benchmarked separately on real data.
-REG_SUITE("Plain", byte_wm::detail::PlainByteRank, "Uniform", Dist::Uniform, "Hot", Regime::Hot);
-REG_SUITE("Plain", byte_wm::detail::PlainByteRank, "Uniform", Dist::Uniform, "Cold", Regime::Cold);
-REG_SUITE("Compressed", byte_wm::detail::CompressedByteRank, "Uniform", Dist::Uniform, "Hot", Regime::Hot);
-REG_SUITE("Compressed", byte_wm::detail::CompressedByteRank, "Uniform", Dist::Uniform, "Cold", Regime::Cold);
-
-#undef REG_SUITE
-
-// On-demand block size sweep (excluded from default CI filter via -sweep_bsize)
-#define REG_BSIZE_SWEEP(BS)                                                                                  \
-    BENCHMARK_TEMPLATE(BM_access, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot)    \
-        ->Name("sweep_bsize/access/Plain/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                          \
-    BENCHMARK_TEMPLATE(BM_access, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold)   \
-        ->Name("sweep_bsize/access/Plain/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME);                         \
-    BENCHMARK_TEMPLATE(BM_rank, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot)      \
-        ->Name("sweep_bsize/rank/Plain/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                            \
-    BENCHMARK_TEMPLATE(BM_rank, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold)     \
-        ->Name("sweep_bsize/rank/Plain/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME);                           \
-    BENCHMARK_TEMPLATE(BM_select, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot)    \
-        ->Name("sweep_bsize/select/Plain/Uniform/Hot/B" #BS "/" BYTE_WM_SIMD_NAME);                          \
-    BENCHMARK_TEMPLATE(BM_select, BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold)   \
-        ->Name("sweep_bsize/select/Plain/Uniform/Cold/B" #BS "/" BYTE_WM_SIMD_NAME)
-
-REG_BSIZE_SWEEP(1024);
-REG_BSIZE_SWEEP(2048);
-REG_BSIZE_SWEEP(4096);
-
-#undef REG_BSIZE_SWEEP
+template <size_t BS>
+void register_bsize_sweep(const std::string& dist_tag) {
+    const std::string bs = "B" + std::to_string(BS);
+    const std::string hot_sfx = "/Plain/" + dist_tag + "/Hot/" + bs + "/" + BYTE_WM_SIMD_NAME;
+    const std::string cold_sfx = "/Plain/" + dist_tag + "/Cold/" + bs + "/" + BYTE_WM_SIMD_NAME;
+    benchmark::RegisterBenchmark(("sweep_bsize/access" + hot_sfx).c_str(), BM_access<BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot>);
+    benchmark::RegisterBenchmark(("sweep_bsize/access" + cold_sfx).c_str(), BM_access<BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold>);
+    benchmark::RegisterBenchmark(("sweep_bsize/rank" + hot_sfx).c_str(), BM_rank<BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot>);
+    benchmark::RegisterBenchmark(("sweep_bsize/rank" + cold_sfx).c_str(), BM_rank<BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold>);
+    benchmark::RegisterBenchmark(("sweep_bsize/select" + hot_sfx).c_str(), BM_select<BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot>);
+    benchmark::RegisterBenchmark(("sweep_bsize/select" + cold_sfx).c_str(), BM_select<BS, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold>);
+}
 
 } // namespace
 
-BENCHMARK_MAIN();
+int main(int argc, char** argv) {
+    const char* data_file = std::getenv("BYTE_WM_DATA_FILE");
+    const bool has_file = (data_file && *data_file);
+
+    std::string dist_tag = "Uniform";
+    if (const char* ds = std::getenv("BYTE_WM_DATASET"); ds && *ds) {
+        dist_tag = ds;
+    } else if (has_file) {
+        dist_tag = "Custom";
+    }
+
+    if (!has_file) {
+        register_suite<2048, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Hot>("Plain", dist_tag, "Hot");
+    }
+    register_suite<2048, byte_wm::detail::PlainByteRank, Dist::Uniform, Regime::Cold>("Plain", dist_tag, "Cold");
+    if (!has_file) {
+        register_suite<2048, byte_wm::detail::CompressedByteRank, Dist::Uniform, Regime::Hot>("Compressed", dist_tag, "Hot");
+    }
+    register_suite<2048, byte_wm::detail::CompressedByteRank, Dist::Uniform, Regime::Cold>("Compressed", dist_tag, "Cold");
+
+    if (!has_file) {
+        register_bsize_sweep<1024>(dist_tag);
+        register_bsize_sweep<2048>(dist_tag);
+        register_bsize_sweep<4096>(dist_tag);
+    }
+
+    benchmark::Initialize(&argc, argv);
+    if (benchmark::ReportUnrecognizedArguments(argc, argv)) return 1;
+    benchmark::RunSpecifiedBenchmarks();
+    benchmark::Shutdown();
+    return 0;
+}

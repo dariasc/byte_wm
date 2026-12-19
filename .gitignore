@@ -17,6 +17,12 @@ out/
 avx2run
 avx512run
 bench_results*.json
+bench_comparison.json
+bench_compare.txt
+bench_summary.md
+bench_out*/
+results/
+bench-results-*.zip
 
 # Editors & OS
 .vscode/

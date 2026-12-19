@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -54,13 +57,32 @@ void thrash_caches() {
     benchmark::ClobberMemory();
 }
 
-// Identical distribution and seed to bench/gbench_byte_wm.cpp
-sdsl::int_vector<32> generate_data(size_t n, uint64_t seed = 42) {
+// Identical distribution/file loading and seed to bench/gbench_byte_wm.cpp
+sdsl::int_vector<32> load_or_generate_data(size_t target_n, Regime regime, uint64_t seed = 42) {
+    if (const char* path = std::getenv("BYTE_WM_DATA_FILE"); path && *path) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            throw std::runtime_error(std::string("Failed to open BYTE_WM_DATA_FILE: ") + path);
+        }
+        const size_t total = static_cast<size_t>(ifs.tellg()) / sizeof(uint32_t);
+        if (total == 0) {
+            throw std::runtime_error(std::string("Empty BYTE_WM_DATA_FILE: ") + path);
+        }
+        const size_t count = (regime == Regime::Hot) ? std::min(target_n, total) : total;
+        const size_t start = (regime == Regime::Hot && total > count) ? (total - count) / 2 : 0;
+        ifs.seekg(static_cast<std::streamoff>(start * sizeof(uint32_t)));
+        std::vector<uint32_t> raw(count);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(count * sizeof(uint32_t)));
+        sdsl::int_vector<32> data(count);
+        for (size_t i = 0; i < count; ++i) data[i] = raw[i];
+        return data;
+    }
+
     std::mt19937_64 rng(seed);
     constexpr uint64_t max_v = (1ULL << 32) - 1;
-    sdsl::int_vector<32> data(n);
+    sdsl::int_vector<32> data(target_n);
     std::uniform_int_distribution<uint64_t> val_dist(1, max_v);
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < target_n; ++i) {
         data[i] = val_dist(rng);
     }
     return data;
@@ -84,9 +106,8 @@ const BuiltInstance& get_instance(Regime regime) {
 
     auto inst = std::make_unique<BuiltInstance>();
     inst->regime = regime;
-    inst->n = regime_n(regime);
-
-    auto data = generate_data(inst->n);
+    auto data = load_or_generate_data(regime_n(regime), regime);
+    inst->n = data.size();
     sdsl::construct_im(inst->wm, data);
     inst->bytes_per_elem =
         static_cast<double>(sdsl::size_in_bytes(inst->wm)) / static_cast<double>(inst->n);
@@ -221,22 +242,38 @@ void BM_inverse_select(benchmark::State& state) {
     state.counters["bytes_per_elem"] = inst.bytes_per_elem;
 }
 
-#define REG_SDSL(REGIME_TAG, REGIME_E)                                                       \
-    BENCHMARK_TEMPLATE(BM_access, REGIME_E)->Name("access/sdsl_wm_int/Uniform/" REGIME_TAG); \
-    BENCHMARK_TEMPLATE(BM_access_dep, REGIME_E)                                              \
-        ->Name("access_dep/sdsl_wm_int/Uniform/" REGIME_TAG);                                \
-    BENCHMARK_TEMPLATE(BM_rank, REGIME_E)->Name("rank/sdsl_wm_int/Uniform/" REGIME_TAG);     \
-    BENCHMARK_TEMPLATE(BM_rank_dep, REGIME_E)                                                \
-        ->Name("rank_dep/sdsl_wm_int/Uniform/" REGIME_TAG);                                  \
-    BENCHMARK_TEMPLATE(BM_select, REGIME_E)->Name("select/sdsl_wm_int/Uniform/" REGIME_TAG); \
-    BENCHMARK_TEMPLATE(BM_inverse_select, REGIME_E)                                          \
-        ->Name("inverse_select/sdsl_wm_int/Uniform/" REGIME_TAG)
-
-REG_SDSL("Hot", Regime::Hot);
-REG_SDSL("Cold", Regime::Cold);
-
-#undef REG_SDSL
+template <Regime R>
+void register_sdsl(const std::string& dist_tag, const std::string& regime_tag) {
+    const std::string suffix = "/sdsl_wm_int/" + dist_tag + "/" + regime_tag;
+    benchmark::RegisterBenchmark(("access" + suffix).c_str(), BM_access<R>);
+    benchmark::RegisterBenchmark(("access_dep" + suffix).c_str(), BM_access_dep<R>);
+    benchmark::RegisterBenchmark(("rank" + suffix).c_str(), BM_rank<R>);
+    benchmark::RegisterBenchmark(("rank_dep" + suffix).c_str(), BM_rank_dep<R>);
+    benchmark::RegisterBenchmark(("select" + suffix).c_str(), BM_select<R>);
+    benchmark::RegisterBenchmark(("inverse_select" + suffix).c_str(), BM_inverse_select<R>);
+}
 
 } // namespace
 
-BENCHMARK_MAIN();
+int main(int argc, char** argv) {
+    const char* data_file = std::getenv("BYTE_WM_DATA_FILE");
+    const bool has_file = (data_file && *data_file);
+
+    std::string dist_tag = "Uniform";
+    if (const char* ds = std::getenv("BYTE_WM_DATASET"); ds && *ds) {
+        dist_tag = ds;
+    } else if (has_file) {
+        dist_tag = "Custom";
+    }
+
+    if (!has_file) {
+        register_sdsl<Regime::Hot>(dist_tag, "Hot");
+    }
+    register_sdsl<Regime::Cold>(dist_tag, "Cold");
+
+    benchmark::Initialize(&argc, argv);
+    if (benchmark::ReportUnrecognizedArguments(argc, argv)) return 1;
+    benchmark::RunSpecifiedBenchmarks();
+    benchmark::Shutdown();
+    return 0;
+}
