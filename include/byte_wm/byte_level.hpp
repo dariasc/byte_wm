@@ -149,16 +149,7 @@ public:
             if (next_idx) {
                 const uint64_t est = cur_C + total;
                 if (est <= next_idx->n) {
-                    const size_t nb = est / B_SIZE;
-                    const size_t nsb = est / S_SIZE;
-                    __builtin_prefetch(&next_idx->superblocks[nsb].count[next_c], 0, 1);
-                    __builtin_prefetch(&next_idx->blocks[nb].count[next_c], 0, 1);
-                    const size_t noff = est - nb * B_SIZE;
-                    const uint8_t* dp = (noff > B_SIZE / 2)
-                        ? (next_idx->data.data() + est)
-                        : (next_idx->data.data() + nb * B_SIZE);
-                    __builtin_prefetch(dp, 0, 0);
-                    __builtin_prefetch(dp + 64, 0, 0);
+                    next_idx->prefetch_rank_at(next_c, static_cast<size_t>(est));
                 }
             }
         };
@@ -389,13 +380,39 @@ public:
                                        superblocks[sb_e_idx].count, b_e, cand_start, cand_limit);
     }
 
+    inline void prefetch_rank_at(uint8_t c, size_t idx) const {
+        if (idx == 0 || idx > n) return;
+        const size_t b_idx = idx / B_SIZE;
+        const size_t offset = idx - b_idx * B_SIZE;
+        const bool bwd = (offset > B_SIZE / 2) & ((b_idx + 1) * B_SIZE <= n);
+        const size_t tb = b_idx + static_cast<size_t>(bwd);
+        const size_t tsb = (tb * B_SIZE) / S_SIZE;
+        const uint8_t* dp = bwd ? (data.data() + idx) : (data.data() + b_idx * B_SIZE);
+        __builtin_prefetch(&superblocks[tsb].count[c], 0, 1);
+        __builtin_prefetch(&blocks[tb].count[c], 0, 1);
+        __builtin_prefetch(dp, 0, 0);
+        __builtin_prefetch(dp + 64, 0, 0);
+    }
+
     inline uint32_t count_in_slice(size_t l, size_t r, uint8_t c) const {
         if (__builtin_expect(l > r, 0)) return 0;
         return count_bytes(data.data() + l, r - l + 1, c);
     }
 
+    // Count occurrences of c in [start, end) without computing rank(start) on short ranges.
+    inline size_t count_in_range(uint8_t c, size_t start, size_t end) const {
+        if (__builtin_expect(start >= end, 0)) return 0;
+        if (end > n) end = n;
+        if (start >= end) return 0;
+        if (end - start <= B_SIZE) {
+            return count_bytes(data.data() + start, end - start, c);
+        }
+        auto [rs, re] = rank_pair(c, start, end);
+        return re - rs;
+    }
+
     inline std::pair<size_t, size_t> rank_pair(uint8_t c, size_t l, size_t r_plus_1) const {
-        size_t rl = rank(c, l);
+        const size_t rl = rank(c, l);
         if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
         if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
             return {rl, rl + count_in_slice(l, r_plus_1 - 1, c)};
@@ -406,7 +423,7 @@ public:
     inline std::pair<size_t, size_t> rank_pair_prefetch_next(
         uint8_t c, size_t l, size_t r_plus_1,
         const PlainByteRank* next_idx, uint8_t next_c, uint64_t cur_C) const {
-        size_t rl = rank_prefetch_next(c, l, next_idx, next_c, cur_C);
+        const size_t rl = rank_prefetch_next(c, l, next_idx, next_c, cur_C);
         if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
         if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
             return {rl, rl + count_in_slice(l, r_plus_1 - 1, c)};
@@ -417,9 +434,16 @@ public:
     inline std::pair<size_t, size_t> rank_pair_prefetch_data(
         uint8_t c, size_t l, size_t r_plus_1,
         const PlainByteRank* next_idx, uint64_t cur_C) const {
-        size_t rl = rank_prefetch_data(c, l, next_idx, cur_C);
-        if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
-        if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
+        if (__builtin_expect(l >= r_plus_1, 0)) {
+            size_t rl = rank_prefetch_data(c, l, next_idx, cur_C);
+            return {rl, rl};
+        }
+        const bool same_blk = (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128);
+        if (!same_blk) {
+            prefetch_rank_at(c, r_plus_1);
+        }
+        const size_t rl = rank_prefetch_data(c, l, next_idx, cur_C);
+        if (same_blk) {
             return {rl, rl + count_in_slice(l, r_plus_1 - 1, c)};
         }
         return {rl, rank(c, r_plus_1)};
@@ -1951,13 +1975,50 @@ public:
         return total;
     }
 
+    inline void prefetch_rank_at(uint8_t c, size_t idx) const {
+        if (idx == 0 || idx > n || c >= sigma) return;
+        const size_t b_idx = idx / B_SIZE;
+        const size_t sb_idx = idx / S_SIZE;
+        __builtin_prefetch(&superblocks[sb_idx * sigma + c], 0, 1);
+        __builtin_prefetch(&blocks[b_idx * sigma + c], 0, 1);
+        if ((b_idx + 1) * B_SIZE <= n) {
+            __builtin_prefetch(&blocks[(b_idx + 1) * sigma + c], 0, 1);
+        }
+        __builtin_prefetch(&blk_rel_meta[b_idx], 0, 1);
+        __builtin_prefetch(&sb_payload_off[sb_idx], 0, 1);
+    }
+
+    // Count occurrences of c in [start, end) without extra block-count DRAM misses on short ranges.
+    inline size_t count_in_range(uint8_t c, size_t start, size_t end) const {
+        if (__builtin_expect(n == 0 || c >= sigma || start >= end, 0)) return 0;
+        if (end > n) end = n;
+        if (start >= end) return 0;
+        const size_t b_s = start / B_SIZE;
+        const size_t b_e = (end - 1) / B_SIZE;
+        if (b_s == b_e) {
+            return count_in_block_slice(b_s, start - b_s * B_SIZE, end - b_s * B_SIZE, c);
+        }
+        if (b_e == b_s + 1) {
+            return count_in_block_slice(b_s, start - b_s * B_SIZE, B_SIZE, c) +
+                   count_in_block_slice(b_e, 0, end - b_e * B_SIZE, c);
+        }
+        auto [rs, re] = rank_pair(c, start, end);
+        return re - rs;
+    }
+
     inline std::pair<size_t, size_t> rank_pair(uint8_t c, size_t l, size_t r_plus_1) const {
         if (__builtin_expect(n == 0 || c >= sigma, 0)) return {0, 0};
-        size_t rl = rank(c, l);
-        if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
         if (r_plus_1 > n) r_plus_1 = n;
-        if (l >= r_plus_1) return {rl, rl};
-        if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
+        if (__builtin_expect(l >= r_plus_1, 0)) {
+            size_t rl = rank(c, l);
+            return {rl, rl};
+        }
+        const bool same_blk = (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128);
+        if (!same_blk) {
+            prefetch_rank_at(c, r_plus_1);
+        }
+        const size_t rl = rank(c, l);
+        if (same_blk) {
             return {rl, rl + count_in_slice(l, r_plus_1 - 1, c)};
         }
         return {rl, rank(c, r_plus_1)};
@@ -1967,11 +2028,17 @@ public:
         uint8_t c, size_t l, size_t r_plus_1,
         const CompressedByteRank* next_idx, uint8_t next_c, uint64_t cur_C) const {
         if (__builtin_expect(n == 0 || c >= sigma, 0)) return {0, 0};
-        size_t rl = rank_prefetch_next(c, l, next_idx, next_c, cur_C);
-        if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
         if (r_plus_1 > n) r_plus_1 = n;
-        if (l >= r_plus_1) return {rl, rl};
-        if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
+        if (__builtin_expect(l >= r_plus_1, 0)) {
+            size_t rl = rank_prefetch_next(c, l, next_idx, next_c, cur_C);
+            return {rl, rl};
+        }
+        const bool same_blk = (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128);
+        if (!same_blk) {
+            prefetch_rank_at(c, r_plus_1);
+        }
+        const size_t rl = rank_prefetch_next(c, l, next_idx, next_c, cur_C);
+        if (same_blk) {
             return {rl, rl + count_in_slice(l, r_plus_1 - 1, c)};
         }
         return {rl, rank_prefetch_next(c, r_plus_1, next_idx, next_c, cur_C)};
@@ -1981,11 +2048,17 @@ public:
         uint8_t c, size_t l, size_t r_plus_1,
         const CompressedByteRank* next_idx, uint64_t cur_C) const {
         if (__builtin_expect(n == 0 || c >= sigma, 0)) return {0, 0};
-        size_t rl = rank_prefetch_data(c, l, next_idx, cur_C);
-        if (__builtin_expect(l >= r_plus_1, 0)) return {rl, rl};
         if (r_plus_1 > n) r_plus_1 = n;
-        if (l >= r_plus_1) return {rl, rl};
-        if (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128) {
+        if (__builtin_expect(l >= r_plus_1, 0)) {
+            size_t rl = rank_prefetch_data(c, l, next_idx, cur_C);
+            return {rl, rl};
+        }
+        const bool same_blk = (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || (r_plus_1 - l) <= 128);
+        if (!same_blk) {
+            prefetch_rank_at(c, r_plus_1);
+        }
+        const size_t rl = rank_prefetch_data(c, l, next_idx, cur_C);
+        if (same_blk) {
             return {rl, rl + count_in_slice(l, r_plus_1 - 1, c)};
         }
         return {rl, rank(c, r_plus_1)};

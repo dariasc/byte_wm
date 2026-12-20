@@ -217,24 +217,34 @@ public:
 
     // Rank of symbol val in [0..pos-1]
     inline size_type rank(size_type pos, value_type val) const {
-        if (__builtin_expect(pos == 0 || val > max_val, 0)) return 0;
+        if (__builtin_expect(pos == 0 || val > max_val || n == 0, 0)) return 0;
         if (__builtin_expect(pos > n, 0)) pos = n;
 
-        size_type idx = pos;
-        size_type start = 0;
+        const uint8_t b0 = (val >> ((k_byte - 1) * 8)) & 0xFF;
+        if (k_byte == 1) {
+            return byte_levels[0].index.rank(b0, pos);
+        }
 
-        for (int l = 0; l < k_byte; ++l) {
-            uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            uint64_t base_c = byte_levels[l].C[byte];
-            const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
-            uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
+        const uint64_t base0 = byte_levels[0].C[b0];
+        const uint8_t b1 = (val >> ((k_byte - 2) * 8)) & 0xFF;
+        size_type start = base0;
+        size_type idx = base0 + byte_levels[0].index.rank_prefetch_next(
+            b0, pos, &byte_levels[1].index, b1, base0);
+        if (idx == start) return 0;
+
+        for (int l = 1; l < k_byte - 1; ++l) {
+            const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
+            const uint64_t base_c = byte_levels[l].C[byte];
+            const auto* next_idx = &byte_levels[l + 1].index;
+            const uint8_t next_b = (val >> ((k_byte - 2 - l) * 8)) & 0xFF;
             auto [rs, ri] = byte_levels[l].index.rank_pair_prefetch_next(byte, start, idx, next_idx, next_b, base_c);
             start = base_c + rs;
             idx = base_c + ri;
             if (idx == start) return 0;
         }
 
-        return (idx >= start) ? (idx - start) : 0;
+        const uint8_t b_last = val & 0xFF;
+        return byte_levels[k_byte - 1].index.count_in_range(b_last, start, idx);
     }
 
     // Select: 1-indexed occurrence k of val
@@ -377,57 +387,100 @@ public:
 
         size_type cur_l = left;
         size_type cur_r = right + 1;
-        for (int l = 0; l < k_byte; ++l) {
-            uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            uint64_t base_c = byte_levels[l].C[byte];
-            const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
-            uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
-            auto [rl, rr] = byte_levels[l].index.rank_pair_prefetch_next(byte, cur_l, cur_r, next_idx, next_b, base_c);
-            if (rl >= rr) return 0;
-            cur_l = base_c + rl;
-            cur_r = base_c + rr;
+        for (int l = 0; l < k_byte - 1; ++l) {
+            const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
+            const uint64_t base_c = byte_levels[l].C[byte];
+            const auto* next_idx = &byte_levels[l + 1].index;
+            const uint8_t next_b = (val >> ((k_byte - 2 - l) * 8)) & 0xFF;
+            if (cur_r - cur_l == 1) {
+                if (byte_levels[l].index.access(cur_l) != byte) return 0;
+                const size_type rl = byte_levels[l].index.rank_prefetch_next(byte, cur_l, next_idx, next_b, base_c);
+                cur_l = base_c + rl;
+                cur_r = cur_l + 1;
+            } else {
+                auto [rl, rr] = byte_levels[l].index.rank_pair_prefetch_next(byte, cur_l, cur_r, next_idx, next_b, base_c);
+                if (rl >= rr) return 0;
+                cur_l = base_c + rl;
+                cur_r = base_c + rr;
+            }
         }
-        return cur_r - cur_l;
+        return byte_levels[k_byte - 1].index.count_in_range(val & 0xFF, cur_l, cur_r);
     }
 
-    // Backward step: single-pass joint tracking of left and right boundaries
+    // Backward step: single-pass joint tracking of left, right, and bucket start
     inline std::pair<size_type, size_type> backward_step(size_type left, size_type right, value_type val) const {
-        if (__builtin_expect(left > right || val > max_val, 0)) return {1, 0};
+        if (__builtin_expect(left > right || val > max_val || n == 0, 0)) return {1, 0};
         if (__builtin_expect(right >= n, 0)) right = n - 1;
 
-        size_type cur_l = left;
-        size_type cur_r = right + 1;
-
-        for (int l = 0; l < k_byte; ++l) {
-            uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            uint64_t base_c = byte_levels[l].C[byte];
-            const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
-            uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
-
-            auto [rl, rr] = byte_levels[l].index.rank_pair_prefetch_next(byte, cur_l, cur_r, next_idx, next_b, base_c);
+        const uint8_t b0 = (val >> ((k_byte - 1) * 8)) & 0xFF;
+        const uint64_t base0 = byte_levels[0].C[b0];
+        if (k_byte == 1) {
+            if (left == right) {
+                if (byte_levels[0].index.access(left) != b0) return {1, 0};
+                const size_type rl = byte_levels[0].index.rank(b0, left);
+                return {rl, rl};
+            }
+            auto [rl, rr] = byte_levels[0].index.rank_pair(b0, left, right + 1);
             if (rl >= rr) return {1, 0};
-
-            cur_l = base_c + rl;
-            cur_r = base_c + rr;
+            return {rl, rr - 1};
         }
 
-        size_type start = byte_levels[0].C[(val >> ((k_byte - 1) * 8)) & 0xFF];
+        const uint8_t b1 = (val >> ((k_byte - 2) * 8)) & 0xFF;
+        size_type cur_l, cur_r;
+        if (left == right) {
+            if (byte_levels[0].index.access(left) != b0) return {1, 0};
+            const size_type rl = byte_levels[0].index.rank_prefetch_next(b0, left, &byte_levels[1].index, b1, base0);
+            cur_l = base0 + rl;
+            cur_r = cur_l + 1;
+        } else {
+            auto [rl, rr] = byte_levels[0].index.rank_pair_prefetch_next(
+                b0, left, right + 1, &byte_levels[1].index, b1, base0);
+            if (rl >= rr) return {1, 0};
+            cur_l = base0 + rl;
+            cur_r = base0 + rr;
+        }
+
+        size_type start = base0;
         for (int l = 1; l < k_byte; ++l) {
-            uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            uint64_t base_c = byte_levels[l].C[byte];
+            const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
+            const uint64_t base_c = byte_levels[l].C[byte];
             const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
-            uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
-            start = base_c + (start == 0 ? 0 : byte_levels[l].index.rank_prefetch_next(byte, start, next_idx, next_b, base_c));
+            const uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
+            const size_type prev_l = cur_l;
+
+            if (cur_r - cur_l == 1) {
+                if (byte_levels[l].index.access(cur_l) != byte) return {1, 0};
+                if (start != prev_l) {
+                    byte_levels[l].index.prefetch_rank_at(byte, start);
+                }
+                const size_type rl = byte_levels[l].index.rank_prefetch_next(byte, cur_l, next_idx, next_b, base_c);
+                cur_l = base_c + rl;
+                cur_r = cur_l + 1;
+            } else {
+                if (start != prev_l) {
+                    byte_levels[l].index.prefetch_rank_at(byte, start);
+                }
+                auto [rl, rr] = byte_levels[l].index.rank_pair_prefetch_next(byte, cur_l, cur_r, next_idx, next_b, base_c);
+                if (rl >= rr) return {1, 0};
+                cur_l = base_c + rl;
+                cur_r = base_c + rr;
+            }
+
+            if (start == prev_l) {
+                start = cur_l;
+            } else {
+                start = base_c + (start == 0 ? 0 : byte_levels[l].index.rank_prefetch_next(byte, start, next_idx, next_b, base_c));
+            }
         }
 
-        size_type r_l = (cur_l >= start) ? (cur_l - start) : 0;
-        size_type r_r = (cur_r >= start) ? (cur_r - start) : 0;
+        const size_type r_l = (cur_l >= start) ? (cur_l - start) : 0;
+        const size_type r_r = (cur_r >= start) ? (cur_r - start) : 0;
         return {r_l, r_r - 1};
     }
 
     template <class Cache>
     inline std::pair<size_type, size_type> backward_step(size_type left, size_type right, value_type val, const Cache& cache) const {
-        if (__builtin_expect(left > right || val > max_val, 0)) return {1, 0};
+        if (__builtin_expect(left > right || val > max_val || n == 0, 0)) return {1, 0};
         if (__builtin_expect(right >= n, 0)) right = n - 1;
 
         if (cache.cached_ans != val || val == 0 || k_byte == 0) {
@@ -437,22 +490,46 @@ public:
         const int last = k_byte - 1;
         size_type cur_l = cache.l_stack[last];
         size_type cur_r = cache.r_stack[last] + 1;
-        uint8_t byte = val & 0xFF;
-        uint64_t base_c = byte_levels[last].C[byte];
+        const uint8_t byte = val & 0xFF;
+        const uint64_t base_c = byte_levels[last].C[byte];
 
-        auto [rl, rr] = byte_levels[last].index.rank_pair(byte, cur_l, cur_r);
-        if (rl >= rr) return {1, 0};
-        cur_l = base_c + rl;
-        cur_r = base_c + rr;
-
-        size_type start = byte_levels[0].C[(val >> ((k_byte - 1) * 8)) & 0xFF];
-        for (int l = 1; l < k_byte; ++l) {
-            uint8_t b = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-            start = byte_levels[l].C[b] + (start == 0 ? 0 : byte_levels[l].index.rank(b, start));
+        if (k_byte == 1) {
+            if (cur_r - cur_l == 1) {
+                if (byte_levels[0].index.access(cur_l) != byte) return {1, 0};
+                const size_type rl = byte_levels[0].index.rank(byte, cur_l);
+                return {rl, rl};
+            }
+            auto [rl, rr] = byte_levels[0].index.rank_pair(byte, cur_l, cur_r);
+            if (rl >= rr) return {1, 0};
+            return {rl, rr - 1};
         }
 
-        size_type r_l = (cur_l >= start) ? (cur_l - start) : 0;
-        size_type r_r = (cur_r >= start) ? (cur_r - start) : 0;
+        size_type start = byte_levels[0].C[(val >> ((k_byte - 1) * 8)) & 0xFF];
+        const uint8_t b1 = (val >> ((k_byte - 2) * 8)) & 0xFF;
+        byte_levels[1].index.prefetch_rank_at(b1, start);
+
+        if (cur_r - cur_l == 1) {
+            if (byte_levels[last].index.access(cur_l) != byte) return {1, 0};
+            const size_type rl = byte_levels[last].index.rank(byte, cur_l);
+            cur_l = base_c + rl;
+            cur_r = cur_l + 1;
+        } else {
+            auto [rl, rr] = byte_levels[last].index.rank_pair(byte, cur_l, cur_r);
+            if (rl >= rr) return {1, 0};
+            cur_l = base_c + rl;
+            cur_r = base_c + rr;
+        }
+
+        for (int l = 1; l < k_byte; ++l) {
+            const uint8_t b = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
+            const uint64_t bc = byte_levels[l].C[b];
+            const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
+            const uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
+            start = bc + (start == 0 ? 0 : byte_levels[l].index.rank_prefetch_next(b, start, next_idx, next_b, bc));
+        }
+
+        const size_type r_l = (cur_l >= start) ? (cur_l - start) : 0;
+        const size_type r_r = (cur_r >= start) ? (cur_r - start) : 0;
         return {r_l, r_r - 1};
     }
 
