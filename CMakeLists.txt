@@ -65,7 +65,7 @@ if(BYTE_WM_BUILD_GBENCH)
             target_compile_options(${target} PRIVATE -O3 -Wall -Wextra -falign-functions=64)
         endif()
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-            target_compile_options(${target} PRIVATE -falign-loops=32)
+            target_compile_options(${target} PRIVATE -falign-loops=32 -falign-jumps=32)
         endif()
     endforeach()
 
