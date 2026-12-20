@@ -1370,8 +1370,8 @@ public:
         in.read(reinterpret_cast<char*>(&val), sizeof(T));
     }
 
-    template <class T>
-    static size_type write_vec(const std::vector<T>& vec, std::ostream& out) {
+    template <class T, class Alloc>
+    static size_type write_vec(const std::vector<T, Alloc>& vec, std::ostream& out) {
         size_type written_bytes = 0;
         size_t sz = vec.size();
         written_bytes += write_pod(sz, out);
@@ -1382,8 +1382,8 @@ public:
         return written_bytes;
     }
 
-    template <class T>
-    static void read_vec(std::vector<T>& vec, std::istream& in) {
+    template <class T, class Alloc>
+    static void read_vec(std::vector<T, Alloc>& vec, std::istream& in) {
         size_t sz = 0;
         read_pod(sz, in);
         vec.resize(sz);

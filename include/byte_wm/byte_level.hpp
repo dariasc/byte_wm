@@ -11,13 +11,67 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <iostream>
+#include <new>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include <byte_wm/simd/simd_kernels.hpp>
+
+namespace byte_wm::detail {
+
+template <class T>
+struct HugePageAllocator {
+    using value_type = T;
+    static constexpr size_t HUGE_PAGE_SIZE = 2ULL << 20;
+
+    HugePageAllocator() noexcept = default;
+    template <class U>
+    HugePageAllocator(const HugePageAllocator<U>&) noexcept {}
+
+    T* allocate(size_t count) {
+        if (count == 0) return nullptr;
+        if (count > static_cast<size_t>(-1) / sizeof(T)) throw std::bad_alloc();
+        const size_t bytes = count * sizeof(T);
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(BYTE_WM_DISABLE_HUGEPAGE)
+        if (bytes >= HUGE_PAGE_SIZE) {
+            void* p = nullptr;
+            if (posix_memalign(&p, HUGE_PAGE_SIZE, bytes) != 0 || !p) {
+                throw std::bad_alloc();
+            }
+            madvise(p, bytes, MADV_HUGEPAGE);
+            return static_cast<T*>(p);
+        }
+#endif
+        return static_cast<T*>(::operator new(bytes, std::align_val_t{alignof(T)}));
+    }
+
+    void deallocate(T* p, size_t count) noexcept {
+        if (!p) return;
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(BYTE_WM_DISABLE_HUGEPAGE)
+        if (count * sizeof(T) >= HUGE_PAGE_SIZE) {
+            std::free(p);
+            return;
+        }
+#else
+        (void)count;
+#endif
+        ::operator delete(p, std::align_val_t{alignof(T)});
+    }
+};
+
+template <class T, class U>
+inline bool operator==(const HugePageAllocator<T>&, const HugePageAllocator<U>&) noexcept { return true; }
+template <class T, class U>
+inline bool operator!=(const HugePageAllocator<T>&, const HugePageAllocator<U>&) noexcept { return false; }
+
+} // namespace byte_wm::detail
 
 #if defined(__GNUC__) || defined(__clang__)
 #define BYTE_WM_ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -66,14 +120,14 @@ public:
     struct Block { uint16_t count[256]; };
 
     size_t n = 0;
-    std::vector<uint8_t> data;
+    std::vector<uint8_t, HugePageAllocator<uint8_t>> data;
     std::vector<Superblock> superblocks;
-    std::vector<Block> blocks;
+    std::vector<Block, HugePageAllocator<Block>> blocks;
 
     void build(const std::vector<uint8_t>& input) {
         n = input.size();
-        data = input;
         data.resize(n + 64, 0);
+        if (n > 0) std::memcpy(data.data(), input.data(), n);
 
         size_t num_sb = (n + S_SIZE - 1) / S_SIZE;
         size_t num_b = (n + B_SIZE - 1) / B_SIZE;
@@ -1566,8 +1620,8 @@ private:
         hist[vals[r_e]] += static_cast<CountT>(e - prev);
     }
 
-    template <class T>
-    static size_t write_pod_vec(const std::vector<T>& vec, std::ostream& out) {
+    template <class T, class Alloc>
+    static size_t write_pod_vec(const std::vector<T, Alloc>& vec, std::ostream& out) {
         size_t sz = vec.size();
         out.write(reinterpret_cast<const char*>(&sz), sizeof(sz));
         size_t written = sizeof(sz);
@@ -1578,8 +1632,8 @@ private:
         return written;
     }
 
-    template <class T>
-    static void read_pod_vec(std::vector<T>& vec, std::istream& in) {
+    template <class T, class Alloc>
+    static void read_pod_vec(std::vector<T, Alloc>& vec, std::istream& in) {
         size_t sz = 0;
         in.read(reinterpret_cast<char*>(&sz), sizeof(sz));
         vec.resize(sz);
@@ -1593,10 +1647,10 @@ public:
     size_t n = 0;
     uint16_t sigma = 256;
     std::vector<uint32_t> superblocks;
-    std::vector<uint16_t> blocks;
+    std::vector<uint16_t, HugePageAllocator<uint16_t>> blocks;
     std::vector<uint64_t> sb_payload_off;
     std::vector<uint16_t> blk_rel_meta;
-    std::vector<uint8_t> payload;
+    std::vector<uint8_t, HugePageAllocator<uint8_t>> payload;
 
     void build(const std::vector<uint8_t>& input, uint32_t hrle_threshold_pct = 70) {
         n = input.size();
