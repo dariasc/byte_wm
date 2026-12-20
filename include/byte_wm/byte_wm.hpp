@@ -286,20 +286,29 @@ public:
     // Inverse select: returns {rank(pos, c), c} where c = (*this)[pos] in a single downward pass
     inline std::pair<size_type, value_type> inverse_select(size_type pos) const {
         assert(pos < n);
-        value_type val = 0;
-        size_type cur_pos = pos;
-        size_type start = 0;
+        const uint8_t b0 = byte_levels[0].index.access(pos);
+        if (k_byte == 1) {
+            return {byte_levels[0].index.rank(b0, pos), static_cast<value_type>(b0)};
+        }
 
-        for (int l = 0; l < k_byte; ++l) {
-            uint8_t byte = byte_levels[l].index.access(cur_pos);
+        value_type val = b0;
+        const uint64_t base0 = byte_levels[0].C[b0];
+        size_type start = base0;
+        size_type cur_pos = base0 + byte_levels[0].index.rank_prefetch_data(
+            b0, pos, &byte_levels[1].index, base0);
+
+        for (int l = 1; l < k_byte - 1; ++l) {
+            const uint8_t byte = byte_levels[l].index.access(cur_pos);
             val = (val << 8) | byte;
-            uint64_t base_c = byte_levels[l].C[byte];
+            const uint64_t base_c = byte_levels[l].C[byte];
             auto [rs, rp] = byte_levels[l].index.rank_pair(byte, start, cur_pos);
             start = base_c + rs;
             cur_pos = base_c + rp;
         }
 
-        size_type rnk = (cur_pos >= start) ? (cur_pos - start) : 0;
+        const uint8_t b_last = byte_levels[k_byte - 1].index.access(cur_pos);
+        val = (val << 8) | b_last;
+        const size_type rnk = byte_levels[k_byte - 1].index.count_in_range(b_last, start, cur_pos);
         return {rnk, val};
     }
 
