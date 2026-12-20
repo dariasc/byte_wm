@@ -1946,25 +1946,18 @@ public:
         const uint32_t sb_val = superblocks[sb_idx * sigma + c];
         const uint32_t base = sb_val + blocks[b_idx * sigma + c];
 
-        const bool has_full = (offset != 0) && ((b_idx + 1) * B_SIZE <= n);
-        uint32_t next = base;
-        uint32_t est_r = base;
-        if (has_full) {
+        if (next_idx) {
+            next_idx->prefetch_rank_at(next_c, static_cast<size_t>(cur_C + base));
+        }
+
+        if (offset == 0) return base;
+
+        if ((b_idx + 1) * B_SIZE <= n) {
             const size_t next_b = b_idx + 1;
             const uint32_t next_sb = ((next_b * B_SIZE) % S_SIZE == 0)
                                          ? superblocks[(sb_idx + 1) * sigma + c]
                                          : sb_val;
-            next = next_sb + blocks[next_b * sigma + c];
-            est_r = base + static_cast<uint32_t>(
-                (static_cast<uint64_t>(offset) * static_cast<uint64_t>(next - base)) / B_SIZE);
-        }
-
-        if (next_idx) {
-            next_idx->prefetch_rank_at(next_c, static_cast<size_t>(cur_C + est_r));
-        }
-
-        if (offset == 0) return base;
-        if (has_full) {
+            const uint32_t next = next_sb + blocks[next_b * sigma + c];
             if (base == next) return base;
             if (next - base == B_SIZE) return base + static_cast<uint32_t>(offset);
             if (offset > B_SIZE / 2) {
@@ -1990,33 +1983,26 @@ public:
         const uint32_t sb_val = superblocks[sb_idx * sigma + c];
         const uint32_t base = sb_val + blocks[b_idx * sigma + c];
 
-        const bool has_full = (offset != 0) && ((b_idx + 1) * B_SIZE <= n);
-        uint32_t next = base;
-        uint32_t est_r = base;
-        if (has_full) {
-            const size_t next_b = b_idx + 1;
-            const uint32_t next_sb = ((next_b * B_SIZE) % S_SIZE == 0)
-                                         ? superblocks[(sb_idx + 1) * sigma + c]
-                                         : sb_val;
-            next = next_sb + blocks[next_b * sigma + c];
-            est_r = base + static_cast<uint32_t>(
-                (static_cast<uint64_t>(offset) * static_cast<uint64_t>(next - base)) / B_SIZE);
-        }
-
         if (next_idx) {
-            const uint64_t est = cur_C + est_r;
+            const uint64_t est = cur_C + base;
             if (est < next_idx->n) {
                 const size_t nb = static_cast<size_t>(est) / B_SIZE;
                 const size_t nsb = static_cast<size_t>(est) / S_SIZE;
                 const uint16_t nmeta = next_idx->blk_rel_meta[nb];
                 const uint8_t* np = next_idx->payload.data() + next_idx->sb_payload_off[nsb] + (nmeta & 0xFFF8U);
                 const size_t noff = static_cast<size_t>(est) - nb * B_SIZE;
-                __builtin_prefetch(np + (((nmeta & 7U) == MODE_RAW) ? noff : 0), 0, 0);
+                __builtin_prefetch(np + (((nmeta & 7U) == MODE_RAW) ? noff : 0), 0, 1);
             }
         }
 
         if (offset == 0) return base;
-        if (has_full) {
+
+        if ((b_idx + 1) * B_SIZE <= n) {
+            const size_t next_b = b_idx + 1;
+            const uint32_t next_sb = ((next_b * B_SIZE) % S_SIZE == 0)
+                                         ? superblocks[(sb_idx + 1) * sigma + c]
+                                         : sb_val;
+            const uint32_t next = next_sb + blocks[next_b * sigma + c];
             if (base == next) return base;
             if (next - base == B_SIZE) return base + static_cast<uint32_t>(offset);
             if (offset > B_SIZE / 2) {
@@ -2064,7 +2050,7 @@ public:
             const uint8_t* p = payload.data() + sb_payload_off[sb_idx] + (meta & 0xFFF8U);
             const size_t offset = idx - b_idx * B_SIZE;
             const bool raw_bwd = ((meta & 7U) == MODE_RAW) & (offset > B_SIZE / 2) & ((b_idx + 1) * B_SIZE <= n);
-            __builtin_prefetch(p + (raw_bwd ? offset : 0), 0, 0);
+            __builtin_prefetch(p + (raw_bwd ? offset : 0), 0, 1);
         }
     }
 
