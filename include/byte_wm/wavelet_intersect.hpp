@@ -21,6 +21,7 @@ namespace byte_wm {
 struct wavelet_intersect_workspace {
     std::vector<uint64_t> child_l[8];
     std::vector<uint64_t> child_r[8];
+    std::vector<uint64_t> leaf_start;
     int multi_threshold = 0; // 0 = use rank index's default_multi_threshold (12 for raw, 6 for compressed)
 
     void ensure(size_t k) {
@@ -30,6 +31,9 @@ struct wavelet_intersect_workspace {
                 child_l[d].resize(needed);
                 child_r[d].resize(needed);
             }
+        }
+        if (leaf_start.size() < needed) {
+            leaf_start.resize(needed);
         }
     }
 };
@@ -227,15 +231,48 @@ bool intersect_byte_wms_rec(const WM* const* wms, const WM* const* unique_wms,
 
     if constexpr (WithRanks) {
         if (is_leaf) {
-            uint64_t start_u[64];
             uint64_t out_rl[64], out_rr[64];
-            for (int t = 0; t < m; ++t) {
-                const uint64_t val = (prefix << 8) | syms[t];
+            if (m == 1) {
+                const uint64_t val = (prefix << 8) | syms[0];
+                uint64_t start_u[64];
                 for (size_t g = 0; g < num_unique; ++g) {
                     start_u[g] = unique_wms[g]->start_pos(val);
                 }
                 for (size_t i = 0; i < k; ++i) {
                     const uint64_t st = start_u[wm_group[i]];
+                    const uint64_t cur_l = cl[i];
+                    const uint64_t cur_r_incl = cr[i];
+                    out_rl[i] = (cur_l >= st) ? (cur_l - st) : 0;
+                    out_rr[i] = (cur_r_incl >= st) ? (cur_r_incl - st) : 0;
+                }
+                return static_cast<bool>(cb(val, out_rl, out_rr));
+            }
+
+            // Share (k_byte - 1)-level prefix start across all m surviving leaf symbols
+            uint64_t* start_leaf = ws.leaf_start.data();
+            for (size_t g = 0; g < num_unique; ++g) {
+                uint64_t* dst = start_leaf + g * 256;
+                const uint64_t p_st = unique_wms[g]->start_pos_prefix(prefix);
+                const auto& ulvl = unique_wms[g]->byte_levels[d];
+                if (p_st == 0) {
+                    for (int t = 0; t < m; ++t) dst[t] = ulvl.C[syms[t]];
+                } else if (m <= eff_threshold) {
+                    uint32_t rs[16];
+                    ulvl.index.rank_multi_at(p_st, syms, m, rs);
+                    for (int t = 0; t < m; ++t) dst[t] = ulvl.C[syms[t]] + rs[t];
+                } else {
+                    alignas(32) uint32_t rs_all[256];
+                    ulvl.index.rank_all_at(p_st, rs_all);
+                    for (int t = 0; t < m; ++t) {
+                        const uint8_t b = syms[t];
+                        dst[t] = ulvl.C[b] + rs_all[b];
+                    }
+                }
+            }
+            for (int t = 0; t < m; ++t) {
+                const uint64_t val = (prefix << 8) | syms[t];
+                for (size_t i = 0; i < k; ++i) {
+                    const uint64_t st = start_leaf[static_cast<size_t>(wm_group[i]) * 256 + static_cast<size_t>(t)];
                     const uint64_t cur_l = cl[t * k + i];
                     const uint64_t cur_r_incl = cr[t * k + i];
                     out_rl[i] = (cur_l >= st) ? (cur_l - st) : 0;

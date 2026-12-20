@@ -201,6 +201,21 @@ public:
         return idx;
     }
 
+    // Bucket start entering the leaf level (k_byte - 1) for the top (k_byte - 1) bytes `prefix`
+    inline size_type start_pos_prefix(value_type prefix) const {
+        if (__builtin_expect(n == 0 || k_byte <= 1, 0)) return 0;
+        const int last = k_byte - 1;
+        size_type idx = byte_levels[0].C[(prefix >> ((last - 1) * 8)) & 0xFF];
+        for (int l = 1; l < last; ++l) {
+            const uint8_t byte = (prefix >> ((last - 1 - l) * 8)) & 0xFF;
+            const uint64_t base_c = byte_levels[l].C[byte];
+            const auto* next_idx = (l + 1 < last) ? &byte_levels[l + 1].index : nullptr;
+            const uint8_t next_b = (l + 1 < last) ? ((prefix >> ((last - 2 - l) * 8)) & 0xFF) : 0;
+            idx = base_c + (idx == 0 ? 0 : byte_levels[l].index.rank_prefetch_next(byte, idx, next_idx, next_b, base_c));
+        }
+        return idx;
+    }
+
     // Access operator[]: symbol at 0-indexed position idx
     inline value_type operator[](size_type idx) const {
         assert(idx < n);
@@ -690,50 +705,105 @@ private:
         size_type l;
         size_type r;
         value_type prefix;
+        size_type start;
     };
 
+    inline void compute_start_ranks(const ByteLevel& lvl, size_type st, size_type l,
+                                    const uint8_t* syms, const uint32_t* rl, int k,
+                                    uint32_t* st_r) const {
+        if (st == 0) {
+            for (int j = 0; j < k; ++j) st_r[j] = 0;
+            return;
+        }
+        if (st == l) {
+            for (int j = 0; j < k; ++j) st_r[j] = rl[j];
+            return;
+        }
+        if (k == 1) {
+            st_r[0] = lvl.index.rank(syms[0], st);
+            return;
+        }
+        constexpr int eff_threshold =
+            (ByteRank<B_SIZE, 65536>::default_multi_threshold < 16)
+                ? ByteRank<B_SIZE, 65536>::default_multi_threshold
+                : 16;
+        if (k <= eff_threshold) {
+            lvl.index.rank_multi_at(st, syms, k, st_r);
+            return;
+        }
+        alignas(32) uint32_t st_all[256];
+        lvl.index.rank_all_at(st, st_all);
+        for (int j = 0; j < k; ++j) st_r[j] = st_all[syms[j]];
+    }
+
     template <bool WithRanks, class Callback>
-    bool emit_singleton(int d, size_type idx, value_type prefix, Callback& cb) const {
+    bool emit_singleton(int d, size_type idx, value_type prefix, size_type start, Callback& cb) const {
         value_type val = prefix;
+        size_type st = start;
         const int L = static_cast<int>(total_levels);
         for (int ld = d; ld < L; ++ld) {
             const auto& lvl = byte_levels[ld];
             const uint8_t b = lvl.index.access(idx);
             val = (val << 8) | b;
-            if (ld + 1 < L) {
-                idx = lvl.C[b] + lvl.index.rank(b, idx);
-            } else if constexpr (WithRanks) {
-                const size_type st = start_pos(val);
-                const size_type cur_l = lvl.C[b] + lvl.index.rank(b, idx);
-                const size_type r_l = (cur_l >= st) ? (cur_l - st) : 0;
-                return cb(val, r_l, r_l);
+            if constexpr (!WithRanks) {
+                if (ld + 1 < L) {
+                    idx = lvl.C[b] + lvl.index.rank(b, idx);
+                }
+            } else {
+                const uint64_t base_c = lvl.C[b];
+                if (st == idx) {
+                    const size_type r = (idx == 0) ? 0 : lvl.index.rank(b, idx);
+                    idx = base_c + r;
+                    st = idx;
+                } else {
+                    const size_type r_idx = lvl.index.rank(b, idx);
+                    const size_type r_st = (st == 0) ? 0 : lvl.index.rank(b, st);
+                    idx = base_c + r_idx;
+                    st = base_c + r_st;
+                }
             }
         }
         if constexpr (!WithRanks) {
             return cb(val);
+        } else {
+            const size_type r_l = (idx >= st) ? (idx - st) : 0;
+            return cb(val, r_l, r_l);
         }
-        return true;
     }
 
     template <bool WithRanks, class Callback>
     bool for_each_value_wavefront(int d, const WavefrontNode* nodes, size_t cnt, Callback& cb) const {
         if (cnt == 0) return true;
         if (cnt == 1 && nodes[0].l == nodes[0].r) {
-            return emit_singleton<WithRanks>(d, nodes[0].l, nodes[0].prefix, cb);
+            return emit_singleton<WithRanks>(d, nodes[0].l, nodes[0].prefix, nodes[0].start, cb);
         }
         const auto& lvl = byte_levels[d];
 
         const size_t pf_meta_lead = std::min<size_t>(cnt, 8);
         const size_t pf_pay_lead = std::min<size_t>(cnt, 4);
         for (size_t i = 0; i < pf_meta_lead; ++i) lvl.index.prefetch_data_at(nodes[i].l);
-        for (size_t i = 0; i < pf_pay_lead; ++i) lvl.index.prefetch_payload_at(nodes[i].l, nodes[i].l != nodes[i].r);
+        for (size_t i = 0; i < pf_pay_lead; ++i) {
+            lvl.index.prefetch_payload_at(nodes[i].l, nodes[i].l != nodes[i].r);
+            if constexpr (WithRanks) {
+                if (nodes[i].start > 0 && nodes[i].start != nodes[i].l) {
+                    lvl.index.prefetch_rank_endpoints(nodes[i].start, 0);
+                }
+            }
+        }
 
         if (d + 1 == static_cast<int>(total_levels)) {
             uint8_t syms[256];
-            uint32_t rl[256], rr[256];
+            uint32_t rl[256], rr[256], st_r[256];
             for (size_t i = 0; i < cnt; ++i) {
                 if (i + 8 < cnt) lvl.index.prefetch_data_at(nodes[i + 8].l);
-                if (i + 4 < cnt) lvl.index.prefetch_payload_at(nodes[i + 4].l, nodes[i + 4].l != nodes[i + 4].r);
+                if (i + 4 < cnt) {
+                    lvl.index.prefetch_payload_at(nodes[i + 4].l, nodes[i + 4].l != nodes[i + 4].r);
+                    if constexpr (WithRanks) {
+                        if (nodes[i + 4].start > 0 && nodes[i + 4].start != nodes[i + 4].l) {
+                            lvl.index.prefetch_rank_endpoints(nodes[i + 4].start, 0);
+                        }
+                    }
+                }
                 if constexpr (!WithRanks) {
                     if (nodes[i].l == nodes[i].r) {
                         if (!cb((nodes[i].prefix << 8) | lvl.index.access(nodes[i].l))) return false;
@@ -753,20 +823,23 @@ private:
                     if (nodes[i].l == nodes[i].r) {
                         const uint8_t b = lvl.index.access(nodes[i].l);
                         const value_type val = (nodes[i].prefix << 8) | b;
-                        const size_type st = start_pos(val);
-                        const size_type cur_l = lvl.C[b] + lvl.index.rank(b, nodes[i].l);
-                        const size_type r_l = (cur_l >= st) ? (cur_l - st) : 0;
+                        const size_type r_l = (nodes[i].start == nodes[i].l)
+                            ? 0
+                            : [&]() -> size_type {
+                                const size_type rl_val = lvl.index.rank(b, nodes[i].l);
+                                const size_type st_val = (nodes[i].start == 0) ? 0 : lvl.index.rank(b, nodes[i].start);
+                                return (rl_val >= st_val) ? (rl_val - st_val) : 0;
+                            }();
                         if (!cb(val, r_l, r_l)) return false;
                     } else {
                         const int k = lvl.index.range_ranks(nodes[i].l, nodes[i].r, syms, rl, rr);
+                        compute_start_ranks(lvl, nodes[i].start, nodes[i].l, syms, rl, k, st_r);
                         for (int j = 0; j < k; ++j) {
                             const uint8_t b = syms[j];
                             const value_type val = (nodes[i].prefix << 8) | b;
-                            const size_type st = start_pos(val);
-                            const size_type cur_l = lvl.C[b] + rl[j];
-                            const size_type cur_r_incl = lvl.C[b] + rr[j] - 1;
-                            const size_type out_rl = (cur_l >= st) ? (cur_l - st) : 0;
-                            const size_type out_rr = (cur_r_incl >= st) ? (cur_r_incl - st) : 0;
+                            const size_type out_rl = (rl[j] >= st_r[j]) ? (rl[j] - st_r[j]) : 0;
+                            const size_type rr_incl = rr[j] - 1;
+                            const size_type out_rr = (rr_incl >= st_r[j]) ? (rr_incl - st_r[j]) : 0;
                             if (!cb(val, out_rl, out_rr)) return false;
                         }
                     }
@@ -786,25 +859,41 @@ private:
         };
 
         uint8_t syms[256];
-        uint32_t rl[256], rr[256];
+        uint32_t rl[256], rr[256], st_r[256];
         for (size_t i = 0; i < cnt; ++i) {
             if (i + 8 < cnt) lvl.index.prefetch_data_at(nodes[i + 8].l);
-            if (i + 4 < cnt) lvl.index.prefetch_payload_at(nodes[i + 4].l, nodes[i + 4].l != nodes[i + 4].r);
+            if (i + 4 < cnt) {
+                lvl.index.prefetch_payload_at(nodes[i + 4].l, nodes[i + 4].l != nodes[i + 4].r);
+                if constexpr (WithRanks) {
+                    if (nodes[i + 4].start > 0 && nodes[i + 4].start != nodes[i + 4].l) {
+                        lvl.index.prefetch_rank_endpoints(nodes[i + 4].start, 0);
+                    }
+                }
+            }
 
             const size_type l = nodes[i].l;
             const size_type r = nodes[i].r;
             const value_type pref = nodes[i].prefix;
+            const size_type st = nodes[i].start;
             if (l == r) {
                 const uint8_t b = lvl.index.access(l);
                 const size_type nl = lvl.C[b] + lvl.index.rank(b, l);
-                next_buf[next_cnt++] = {nl, nl, (pref << 8) | b};
+                size_type nst = 0;
+                if constexpr (WithRanks) {
+                    nst = (st == l) ? nl : (lvl.C[b] + (st == 0 ? 0 : lvl.index.rank(b, st)));
+                }
+                next_buf[next_cnt++] = {nl, nl, (pref << 8) | b, nst};
                 if (next_cnt == CHUNK && !flush()) return false;
                 continue;
             }
             const int k = lvl.index.range_ranks(l, r, syms, rl, rr);
+            if constexpr (WithRanks) {
+                compute_start_ranks(lvl, st, l, syms, rl, k, st_r);
+            }
             for (int j = 0; j < k; ++j) {
                 const uint8_t b = syms[j];
-                next_buf[next_cnt++] = {lvl.C[b] + rl[j], lvl.C[b] + rr[j] - 1, (pref << 8) | b};
+                const size_type nst = WithRanks ? (lvl.C[b] + st_r[j]) : 0;
+                next_buf[next_cnt++] = {lvl.C[b] + rl[j], lvl.C[b] + rr[j] - 1, (pref << 8) | b, nst};
                 if (next_cnt == CHUNK && !flush()) return false;
             }
         }
@@ -1341,8 +1430,8 @@ public:
     bool for_each_value_in_range(size_type l, size_type r, Callback&& cb) const {
         if (l > r || l >= n) return true;
         if (r >= n) r = n - 1;
-        if (l == r) return emit_singleton<false>(0, l, 0, cb);
-        const WavefrontNode root{l, r, 0};
+        if (l == r) return emit_singleton<false>(0, l, 0, 0, cb);
+        const WavefrontNode root{l, r, 0, 0};
         return for_each_value_wavefront<false>(0, &root, 1, cb);
     }
 
@@ -1352,8 +1441,8 @@ public:
     bool for_each_value_in_range_with_ranks(size_type l, size_type r, Callback&& cb) const {
         if (l > r || l >= n) return true;
         if (r >= n) r = n - 1;
-        if (l == r) return emit_singleton<true>(0, l, 0, cb);
-        const WavefrontNode root{l, r, 0};
+        if (l == r) return emit_singleton<true>(0, l, 0, 0, cb);
+        const WavefrontNode root{l, r, 0, 0};
         return for_each_value_wavefront<true>(0, &root, 1, cb);
     }
 
