@@ -1388,18 +1388,36 @@ public:
                 st[i].start = 0;
                 st[i].done = false;
                 if (wm->k_byte > max_kb) max_kb = wm->k_byte;
-                wm->byte_levels[0].index.prefetch_data_at(l);
-                wm->byte_levels[0].index.prefetch_data_at(r + 1);
             }
         }
 
+        constexpr size_t PF_LEAD = 3;
+        auto prefetch_item = [&](int lvl_idx, size_t idx) {
+            if (st[idx].done) return;
+            const byte_wm* wm = wms[idx];
+            if (lvl_idx >= wm->k_byte) return;
+            const uint8_t byte = (vals[idx] >> ((wm->k_byte - 1 - lvl_idx) * 8)) & 0xFF;
+            const auto& rank_idx = wm->byte_levels[lvl_idx].index;
+            rank_idx.prefetch_rank_t0(byte, st[idx].cur_l);
+            if (st[idx].cur_l / B_SIZE != (st[idx].cur_r - 1) / B_SIZE && (st[idx].cur_r - st[idx].cur_l) > 128) {
+                rank_idx.prefetch_rank_t0(byte, st[idx].cur_r);
+            }
+            if (st[idx].start != 0 && st[idx].start != st[idx].cur_l) {
+                rank_idx.prefetch_rank_t0(byte, st[idx].start);
+            }
+        };
+
         for (int l = 0; l < max_kb; ++l) {
+            const size_t init_pf = std::min(K, PF_LEAD);
+            for (size_t i = 0; i < init_pf; ++i) prefetch_item(l, i);
             for (size_t i = 0; i < K; ++i) {
+                if (i + PF_LEAD < K) prefetch_item(l, i + PF_LEAD);
                 if (st[i].done) continue;
                 const byte_wm* wm = wms[i];
                 if (l >= wm->k_byte) continue;
-                uint8_t byte = (vals[i] >> ((wm->k_byte - 1 - l) * 8)) & 0xFF;
-                uint64_t base_c = wm->byte_levels[l].C[byte];
+                const uint8_t byte = (vals[i] >> ((wm->k_byte - 1 - l) * 8)) & 0xFF;
+                const uint64_t base_c = wm->byte_levels[l].C[byte];
+                const size_type prev_l = st[i].cur_l;
                 auto [rl, rr] = wm->byte_levels[l].index.rank_pair(byte, st[i].cur_l, st[i].cur_r);
                 if (rl >= rr) {
                     out[i] = {1, 0};
@@ -1408,11 +1426,10 @@ public:
                 }
                 st[i].cur_l = base_c + rl;
                 st[i].cur_r = base_c + rr;
-                st[i].start = base_c + (st[i].start == 0 ? 0 : wm->byte_levels[l].index.rank(byte, st[i].start));
-                if (l + 1 < wm->k_byte) {
-                    wm->byte_levels[l + 1].index.prefetch_data_at(st[i].cur_l);
-                    wm->byte_levels[l + 1].index.prefetch_data_at(st[i].cur_r);
-                    wm->byte_levels[l + 1].index.prefetch_data_at(st[i].start);
+                if (st[i].start == prev_l) {
+                    st[i].start = st[i].cur_l;
+                } else {
+                    st[i].start = base_c + (st[i].start == 0 ? 0 : wm->byte_levels[l].index.rank(byte, st[i].start));
                 }
             }
         }
