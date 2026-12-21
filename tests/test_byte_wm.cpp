@@ -171,10 +171,8 @@ void test_differential(const std::vector<uint64_t>& input, const char* label) {
             CHECK(prefix_vals[1] == expected_all[1]);
         }
 
-        // range_minimum_query (stateless and cached)
-        byte_wm::leap_cache cache;
+        // range_minimum_query
         CHECK(wm.range_minimum_query(l, r) == expected_all.front());
-        CHECK(wm.range_minimum_query(l, r, cache) == expected_all.front());
 
         // range_count and backward_step
         for (uint64_t val : sample_vals) {
@@ -194,26 +192,18 @@ void test_differential(const std::vector<uint64_t>& input, const char* label) {
             }
         }
 
-        // range_next_value (stateless and cached monotonic sweep, for positive values)
+        // range_next_value monotonic sweep (for positive values)
         if (*distinct.begin() > 0) {
-            cache.reset();
             uint64_t x = 1;
             size_t idx = 0;
             while (true) {
-                uint64_t stat_ans = wm.range_next_value(x, l, r);
-                uint64_t cach_ans = (x == 1) ? wm.range_minimum_query(l, r, cache)
-                                             : wm.range_next_value(x, l, r, cache);
+                uint64_t ans = wm.range_next_value(x, l, r);
                 if (idx < expected_all.size()) {
-                    CHECK(stat_ans == expected_all[idx]);
-                    CHECK(cach_ans == expected_all[idx]);
-                    auto bs_stat = wm.backward_step(l, r, stat_ans);
-                    auto bs_cach = wm.backward_step(l, r, stat_ans, cache);
-                    CHECK(bs_stat == bs_cach);
-                    x = stat_ans + 1;
+                    CHECK(ans == expected_all[idx]);
+                    x = ans + 1;
                     ++idx;
                 } else {
-                    CHECK(stat_ans == 0);
-                    CHECK(cach_ans == 0);
+                    CHECK(ans == 0);
                     break;
                 }
             }

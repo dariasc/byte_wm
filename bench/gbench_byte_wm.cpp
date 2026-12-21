@@ -329,42 +329,6 @@ void BM_backward_step(benchmark::State& state) {
 }
 
 template <size_t B_SIZE, template <size_t, size_t> class ByteRank, Dist D, Regime R>
-void BM_leap_cached(benchmark::State& state) {
-    const auto& inst = get_instance<B_SIZE, ByteRank>(D, R);
-    prepare_regime(inst.wm, inst.n, R);
-    uint64_t rng = 0xaaaaaaaaaaaaaaaaULL;
-    const size_t n = inst.n;
-    const size_t min_len = std::min<size_t>(16384, n);
-    const size_t max_len = std::min<size_t>(65536, n);
-    const size_t span = std::max<size_t>(1, max_len - min_len);
-
-    byte_wm::leap_cache cache;
-    size_t cur_l = 0, cur_r = 0;
-    uint64_t cur_val = 0;
-    uint32_t step = 0;
-
-    for (auto _ : state) {
-        uint64_t h = splitmix64(rng);
-        if ((step & 7U) == 0 || cur_val == 0) {
-            size_t len = min_len + (h % span);
-            cur_l = (n > len) ? ((h >> 16) % (n - len)) : 0;
-            cur_r = cur_l + len - 1;
-            cur_val = inst.wm.range_minimum_query(cur_l, cur_r, cache);
-        } else {
-            uint64_t target = cur_val + 1 + ((h >> 32) & 0xFFU);
-            cur_val = inst.wm.range_next_value(target, cur_l, cur_r, cache);
-        }
-        if (cur_val != 0) {
-            auto bs = inst.wm.backward_step(cur_l, cur_r, cur_val, cache);
-            benchmark::DoNotOptimize(bs);
-        }
-        benchmark::DoNotOptimize(cur_val);
-        ++step;
-    }
-    state.counters["bytes_per_elem"] = inst.bytes_per_elem;
-}
-
-template <size_t B_SIZE, template <size_t, size_t> class ByteRank, Dist D, Regime R>
 void register_suite(const std::string& rank_tag, const std::string& dist_tag, const std::string& regime_tag) {
     const std::string suffix = "/" + rank_tag + "/" + dist_tag + "/" + regime_tag + "/" + BYTE_WM_SIMD_NAME;
     benchmark::RegisterBenchmark(("access" + suffix).c_str(), BM_access<B_SIZE, ByteRank, D, R>);
@@ -379,7 +343,6 @@ void register_suite(const std::string& rank_tag, const std::string& dist_tag, co
     benchmark::RegisterBenchmark(("range_next_long" + suffix).c_str(), BM_range_next<B_SIZE, ByteRank, D, R, 16384, 65536>);
     benchmark::RegisterBenchmark(("backward_step_short" + suffix).c_str(), BM_backward_step<B_SIZE, ByteRank, D, R, 64, 1024>);
     benchmark::RegisterBenchmark(("backward_step_long" + suffix).c_str(), BM_backward_step<B_SIZE, ByteRank, D, R, 16384, 65536>);
-    benchmark::RegisterBenchmark(("leap_cached" + suffix).c_str(), BM_leap_cached<B_SIZE, ByteRank, D, R>);
 }
 
 template <size_t BS>

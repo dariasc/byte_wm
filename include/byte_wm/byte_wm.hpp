@@ -27,80 +27,6 @@
 
 namespace byte_wm {
 
-struct leap_cache {
-    uint64_t cached_ans = 0;
-    uint8_t seen_mask = 0;
-    uint8_t present_valid = 0;
-    uint8_t ranks_valid = 0;
-    uint8_t start_all_valid = 0;
-    uint8_t start_visit_cnt[8]{};
-    const void* start_wm = nullptr;
-    uint64_t start_cached_val = 0;
-    uint64_t l_stack[12]{};
-    uint64_t r_stack[12]{};
-    uint64_t start_stack[8]{};
-    uint64_t present_stack[8][4]{};
-    alignas(64) uint32_t rl_stack[7][256]{};
-    alignas(64) uint32_t rr_stack[7][256]{};
-    alignas(64) uint32_t start_all[7][256]{};
-
-    leap_cache() noexcept = default;
-    leap_cache(const leap_cache& o) noexcept { copy_from(o); }
-    leap_cache& operator=(const leap_cache& o) noexcept {
-        if (this != &o) copy_from(o);
-        return *this;
-    }
-    void reset() noexcept {
-        cached_ans = 0;
-        seen_mask = 0;
-        present_valid = 0;
-        ranks_valid = 0;
-        start_all_valid = 0;
-        for (int i = 0; i < 8; ++i) start_visit_cnt[i] = 0;
-        start_wm = nullptr;
-        start_cached_val = 0;
-    }
-
-private:
-    void copy_from(const leap_cache& o) noexcept {
-        cached_ans = o.cached_ans;
-        seen_mask = o.seen_mask;
-        present_valid = o.present_valid;
-        ranks_valid = o.ranks_valid;
-        start_all_valid = o.start_all_valid;
-        start_wm = o.start_wm;
-        start_cached_val = o.start_cached_val;
-        if (cached_ans != 0) {
-            for (int i = 0; i < 12; ++i) {
-                l_stack[i] = o.l_stack[i];
-                r_stack[i] = o.r_stack[i];
-            }
-            for (int i = 0; i < 8; ++i) {
-                if ((present_valid >> i) & 1U) {
-                    for (int w = 0; w < 4; ++w) present_stack[i][w] = o.present_stack[i][w];
-                }
-            }
-            for (int i = 0; i < 7; ++i) {
-                if ((ranks_valid >> i) & 1U) {
-                    std::memcpy(rl_stack[i], o.rl_stack[i], sizeof(rl_stack[i]));
-                    std::memcpy(rr_stack[i], o.rr_stack[i], sizeof(rr_stack[i]));
-                }
-            }
-        }
-        if (start_cached_val != 0) {
-            for (int i = 0; i < 8; ++i) {
-                start_stack[i] = o.start_stack[i];
-                start_visit_cnt[i] = o.start_visit_cnt[i];
-            }
-            for (int i = 0; i < 7; ++i) {
-                if ((start_all_valid >> i) & 1U) {
-                    std::memcpy(start_all[i], o.start_all[i], sizeof(start_all[i]));
-                }
-            }
-        }
-    }
-};
-
 template <size_t B_SIZE = 2048,
           template <size_t, size_t> class ByteRank = detail::PlainByteRank>
 class byte_wm {
@@ -517,86 +443,6 @@ public:
         return backward_step_leaf(last, cur_l, cur_r, start, val & 0xFF);
     }
 
-    template <class Cache>
-    inline std::pair<size_type, size_type> backward_step(size_type left, size_type right, value_type val, Cache& cache) const {
-        if (__builtin_expect(left > right || val > max_val || n == 0, 0)) return {1, 0};
-        if (__builtin_expect(right >= n, 0)) right = n - 1;
-
-        if (cache.cached_ans != val || val == 0 || k_byte == 0) {
-            return backward_step(left, right, val);
-        }
-
-        const int last = k_byte - 1;
-        const size_type cur_l = cache.l_stack[last];
-        const size_type cur_r = cache.r_stack[last] + 1;
-        const uint8_t b_last = val & 0xFF;
-
-        if (k_byte == 1) {
-            return backward_step_leaf(0, cur_l, cur_r, 0, b_last);
-        }
-
-        size_type start;
-        if constexpr (!std::is_const_v<Cache>) {
-            int matched = 0;
-            if (cache.start_wm == this && cache.start_cached_val != 0) {
-                while (matched < last) {
-                    const int shift = (k_byte - 1 - matched) * 8;
-                    if (((val >> shift) & 0xFF) != ((cache.start_cached_val >> shift) & 0xFF)) break;
-                    ++matched;
-                }
-            } else {
-                cache.start_wm = this;
-                cache.start_cached_val = 0;
-                cache.start_all_valid = 0;
-                for (int j = 0; j < last; ++j) cache.start_visit_cnt[j] = 0;
-            }
-
-            if (matched == 0) {
-                cache.start_all_valid = 0;
-                for (int j = 0; j < last; ++j) cache.start_visit_cnt[j] = 0;
-                start = byte_levels[0].C[(val >> ((k_byte - 1) * 8)) & 0xFF];
-                cache.start_stack[1] = start;
-                matched = 1;
-            } else {
-                const uint8_t keep = static_cast<uint8_t>((1U << (matched + 1)) - 1U);
-                cache.start_all_valid &= keep;
-                for (int j = matched + 1; j < last; ++j) cache.start_visit_cnt[j] = 0;
-                start = cache.start_stack[matched];
-            }
-
-            for (int l = matched; l < last; ++l) {
-                const uint8_t b = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-                const uint64_t bc = byte_levels[l].C[b];
-                if (start == 0) {
-                    start = bc;
-                } else if ((cache.start_all_valid >> l) & 1U) {
-                    start = bc + cache.start_all[l][b];
-                } else if (++cache.start_visit_cnt[l] >= 4U) {
-                    byte_levels[l].index.rank_all_at(start, cache.start_all[l]);
-                    cache.start_all_valid |= static_cast<uint8_t>(1U << l);
-                    start = bc + cache.start_all[l][b];
-                } else {
-                    const auto* next_idx = (l + 1 < last) ? &byte_levels[l + 1].index : nullptr;
-                    const uint8_t next_b = (l + 1 < last) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
-                    start = bc + byte_levels[l].index.rank_prefetch_next(b, start, next_idx, next_b, bc);
-                }
-                cache.start_stack[l + 1] = start;
-            }
-            cache.start_cached_val = val;
-        } else {
-            start = byte_levels[0].C[(val >> ((k_byte - 1) * 8)) & 0xFF];
-            for (int l = 1; l < last; ++l) {
-                const uint8_t b = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
-                const uint64_t bc = byte_levels[l].C[b];
-                const auto* next_idx = (l + 1 < last) ? &byte_levels[l + 1].index : nullptr;
-                const uint8_t next_b = (l + 1 < last) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
-                start = bc + (start == 0 ? 0 : byte_levels[l].index.rank_prefetch_next(b, start, next_idx, next_b, bc));
-            }
-        }
-
-        return backward_step_leaf(last, cur_l, cur_r, start, b_last);
-    }
-
     inline std::pair<size_type, size_type> backward_step_leaf(
         int last, size_type cur_l, size_type cur_r, size_type start, uint8_t b_last) const {
         const auto& lidx = byte_levels[last].index;
@@ -683,16 +529,11 @@ public:
     }
 
 private:
-    template <bool CheckGe, class CachePtr>
-    inline value_type extract_single_impl(
-        int d, size_type idx, value_type prefix, value_type x, CachePtr cache) const {
+    template <bool CheckGe>
+    inline value_type extract_single(int d, size_type idx, value_type prefix, value_type x) const {
         value_type res = prefix;
         bool equal_so_far = true;
         for (int ld = d; ld < k_byte; ++ld) {
-            if constexpr (!std::is_null_pointer_v<CachePtr>) {
-                cache->l_stack[ld] = idx;
-                cache->r_stack[ld] = idx;
-            }
             const uint8_t b = byte_levels[ld].index.access(idx);
             if constexpr (CheckGe) {
                 if (equal_so_far) {
@@ -710,33 +551,18 @@ private:
         return res;
     }
 
-    template <class CachePtr>
-    value_type range_min_from_level_impl(int d, size_type l, size_type r, value_type prefix, CachePtr cache) const {
-        constexpr bool Cached = !std::is_null_pointer_v<CachePtr>;
+    value_type range_min_from_level(int d, size_type l, size_type r, value_type prefix) const {
         if (l > r) return 0;
         value_type res = prefix;
         for (int l_byte = d; l_byte < k_byte; ++l_byte) {
-            if constexpr (Cached) {
-                const uint8_t keep = static_cast<uint8_t>((1U << l_byte) - 1U);
-                cache->seen_mask &= keep;
-                cache->present_valid &= keep;
-                cache->ranks_valid &= keep;
-                cache->l_stack[l_byte] = l;
-                cache->r_stack[l_byte] = r;
-            }
             if (l == r) {
-                return extract_single_impl<false>(l_byte, l, res, 0, cache);
+                return extract_single<false>(l_byte, l, res, 0);
             }
             if (l_byte + 1 == k_byte) {
-                uint32_t min_b;
-                if constexpr (Cached) min_b = find_symbol_ge_cached(l_byte, l, r, 0, *cache);
-                else min_b = find_symbol_ge_no_rank(l_byte, l, r, 0);
+                const uint32_t min_b = find_symbol_ge_no_rank(l_byte, l, r, 0);
                 return (min_b < 256) ? ((res << 8) | min_b) : 0;
             }
-            auto [min_b, ranks] = [&]() {
-                if constexpr (Cached) return find_first_symbol_ge_cached(l_byte, l, r, 0, *cache);
-                else return find_first_symbol_ge(l_byte, l, r, 0);
-            }();
+            auto [min_b, ranks] = find_first_symbol_ge(l_byte, l, r, 0);
             if (ranks.second <= ranks.first) return 0;
             res = (res << 8) | min_b;
             l = byte_levels[l_byte].C[min_b] + ranks.first;
@@ -745,79 +571,46 @@ private:
         return res;
     }
 
-    template <class CachePtr>
-    value_type range_next_value_helper_impl(
-        int d, value_type x, size_type l, size_type r, value_type prefix, CachePtr cache) const {
-        constexpr bool Cached = !std::is_null_pointer_v<CachePtr>;
+    value_type range_next_value_helper(int d, value_type x, size_type l, size_type r, value_type prefix) const {
         if (l > r) return 0;
         if (d == static_cast<int>(total_levels)) return prefix;
-        if constexpr (Cached) {
-            cache->l_stack[d] = l;
-            cache->r_stack[d] = r;
-        }
 
         if (l == r) {
-            return extract_single_impl<true>(d, l, prefix, x, cache);
+            return extract_single<true>(d, l, prefix, x);
         }
 
         const uint8_t target_b = (x >> ((k_byte - 1 - d) * 8)) & 0xFF;
         if (d + 1 == k_byte) {
-            uint32_t sym;
-            if constexpr (Cached) sym = find_symbol_ge_cached(d, l, r, target_b, *cache);
-            else sym = find_symbol_ge_no_rank(d, l, r, target_b);
+            const uint32_t sym = find_symbol_ge_no_rank(d, l, r, target_b);
             return (sym < 256) ? ((prefix << 8) | sym) : 0;
         }
 
-        auto [sym, ranks] = [&]() {
-            if constexpr (Cached) return find_first_symbol_ge_cached(d, l, r, target_b, *cache);
-            else return find_first_symbol_ge(d, l, r, target_b);
-        }();
+        auto [sym, ranks] = find_first_symbol_ge(d, l, r, target_b);
         if (ranks.second <= ranks.first) return 0;
 
         if (sym == target_b) {
             const size_type next_l = byte_levels[d].C[target_b] + ranks.first;
             const size_type next_r = byte_levels[d].C[target_b] + ranks.second - 1;
-            if constexpr (Cached) {
-                if (!((cache->seen_mask >> (d + 1)) & 1U) || cache->l_stack[d + 1] != next_l || cache->r_stack[d + 1] != next_r) {
-                    const uint8_t keep = static_cast<uint8_t>((1U << (d + 1)) - 1U);
-                    cache->seen_mask &= keep;
-                    cache->present_valid &= keep;
-                    cache->ranks_valid &= keep;
-                }
-            }
-            const value_type ans = range_next_value_helper_impl(d + 1, x, next_l, next_r, (prefix << 8) | target_b, cache);
+            const value_type ans = range_next_value_helper(d + 1, x, next_l, next_r, (prefix << 8) | target_b);
             if (ans != 0) return ans;
 
             if (target_b < 255) {
-                auto [next_b, next_ranks] = [&]() {
-                    if constexpr (Cached) return find_first_symbol_ge_cached(d, l, r, static_cast<uint32_t>(target_b) + 1, *cache);
-                    else return find_first_symbol_ge(d, l, r, static_cast<uint32_t>(target_b) + 1);
-                }();
+                auto [next_b, next_ranks] = find_first_symbol_ge(d, l, r, static_cast<uint32_t>(target_b) + 1);
                 if (next_ranks.second > next_ranks.first) {
-                    return range_min_from_level_impl(
+                    return range_min_from_level(
                         d + 1,
                         byte_levels[d].C[next_b] + next_ranks.first,
                         byte_levels[d].C[next_b] + next_ranks.second - 1,
-                        (prefix << 8) | next_b,
-                        cache);
+                        (prefix << 8) | next_b);
                 }
             }
             return 0;
         }
-        return range_min_from_level_impl(
+        return range_min_from_level(
             d + 1,
             byte_levels[d].C[sym] + ranks.first,
             byte_levels[d].C[sym] + ranks.second - 1,
-            (prefix << 8) | sym,
-            cache);
-    }
-
-    value_type range_min_from_level(int d, size_type l, size_type r, value_type prefix) const {
-        return range_min_from_level_impl(d, l, r, prefix, nullptr);
-    }
-
-    value_type range_next_value_helper(int d, value_type x, size_type l, size_type r, value_type prefix) const {
-        return range_next_value_helper_impl(d, x, l, r, prefix, nullptr);
+            (prefix << 8) | sym);
     }
 
     struct WavefrontNode {
@@ -1014,208 +807,12 @@ private:
         return flush();
     }
 
-    static inline uint32_t next_bit_ge(const uint64_t present[4], uint32_t min_target) {
-        if (min_target >= 256) return 256;
-        int word = static_cast<int>(min_target >> 6);
-        uint64_t mask = present[word] & (~0ULL << (min_target & 63U));
-        if (mask) return static_cast<uint32_t>(word * 64 + __builtin_ctzll(mask));
-        for (int w = word + 1; w < 4; ++w) {
-            if (present[w]) return static_cast<uint32_t>(w * 64 + __builtin_ctzll(present[w]));
-        }
-        return 256;
-    }
-
-    template <class Cache>
-    inline uint32_t find_symbol_ge_cached(int d, size_type l, size_type r, uint32_t min_target, Cache& cache) const {
-        if (min_target >= 256 || l > r) return 256;
-        if ((cache.present_valid >> d) & 1U) {
-            return next_bit_ge(cache.present_stack[d], min_target);
-        }
-        if ((cache.seen_mask >> d) & 1U) {
-            byte_levels[d].index.collect_present_bytes(l, r, cache.present_stack[d]);
-            cache.present_valid |= static_cast<uint8_t>(1U << d);
-            return next_bit_ge(cache.present_stack[d], min_target);
-        }
-        cache.seen_mask |= static_cast<uint8_t>(1U << d);
-        return find_symbol_ge_no_rank(d, l, r, min_target);
-    }
-
-    static inline void build_present_from_ranks(
-        const uint32_t rl[256], const uint32_t rr[256], uint64_t pm[4]) noexcept {
-        pm[0] = pm[1] = pm[2] = pm[3] = 0;
-#if defined(BYTE_WM_USE_SSE4)
-        for (int c = 0; c < 256; c += 4) {
-            __m128i vl = _mm_load_si128(reinterpret_cast<const __m128i*>(rl + c));
-            __m128i vr = _mm_load_si128(reinterpret_cast<const __m128i*>(rr + c));
-            uint64_t m4 = (~static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vl, vr))))) & 0xFU;
-            pm[c >> 6] |= (m4 << (c & 63));
-        }
-#elif defined(BYTE_WM_USE_AVX512)
-        for (int c = 0; c < 256; c += 16) {
-            __m512i vl = _mm512_load_si512(reinterpret_cast<const void*>(rl + c));
-            __m512i vr = _mm512_load_si512(reinterpret_cast<const void*>(rr + c));
-            uint64_t m16 = static_cast<uint64_t>(_mm512_cmpneq_epi32_mask(vl, vr));
-            pm[c >> 6] |= (m16 << (c & 63));
-        }
-#else
-        for (int c = 0; c < 256; c += 8) {
-            __m256i vl = _mm256_load_si256(reinterpret_cast<const __m256i*>(rl + c));
-            __m256i vr = _mm256_load_si256(reinterpret_cast<const __m256i*>(rr + c));
-            uint64_t m8 = (~static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vl, vr))))) & 0xFFU;
-            pm[c >> 6] |= (m8 << (c & 63));
-        }
-#endif
-    }
-
-    template <class Cache>
-    inline std::pair<uint8_t, std::pair<size_type, size_type>> find_first_symbol_ge_cached(
-        int d, size_type l, size_type r, uint32_t min_target, Cache& cache) const {
-        if (min_target >= 256 || l > r) return {255, {0, 0}};
-
-        auto from_cached_ranks = [&]() -> std::pair<uint8_t, std::pair<size_type, size_type>> {
-            const uint32_t best_b = next_bit_ge(cache.present_stack[d], min_target);
-            if (best_b < 256) {
-                const uint8_t b = static_cast<uint8_t>(best_b);
-                const uint64_t rl = cache.rl_stack[d][b];
-                const uint64_t rr = cache.rr_stack[d][b];
-                if (d + 1 < k_byte) {
-                    byte_levels[d + 1].index.prefetch_data_at(byte_levels[d].C[b] + rl);
-                }
-                return {b, {rl, rr}};
-            }
-            return {255, {0, 0}};
-        };
-
-        if ((cache.ranks_valid >> d) & 1U) {
-            return from_cached_ranks();
-        }
-
-        if ((cache.seen_mask >> d) & 1U) {
-            // Multi-block interval: collect_present_bytes already reads all 256 block counts,
-            // so upgrading to rank_pair_all amortizes immediately.
-            // Short (<= 2 block) interval: keep lightweight present-bitmask + single rank_pair.
-            if ((r / B_SIZE) > (l / B_SIZE) + 1) {
-                uint32_t* rl_all = cache.rl_stack[d];
-                uint32_t* rr_all = cache.rr_stack[d];
-                byte_levels[d].index.rank_pair_all(l, r + 1, rl_all, rr_all);
-                build_present_from_ranks(rl_all, rr_all, cache.present_stack[d]);
-                cache.present_valid |= static_cast<uint8_t>(1U << d);
-                cache.ranks_valid |= static_cast<uint8_t>(1U << d);
-                return from_cached_ranks();
-            }
-            const uint32_t best_b = find_symbol_ge_cached(d, l, r, min_target, cache);
-            if (best_b < 256) {
-                const uint8_t b = static_cast<uint8_t>(best_b);
-                const auto* next_idx = (d + 1 < k_byte) ? &byte_levels[d + 1].index : nullptr;
-                auto [rl, rr] = byte_levels[d].index.rank_pair_prefetch_data(
-                    b, l, r + 1, next_idx, byte_levels[d].C[b]);
-                return {b, {rl, rr}};
-            }
-            return {255, {0, 0}};
-        }
-
-        cache.seen_mask |= static_cast<uint8_t>(1U << d);
-        return find_first_symbol_ge(d, l, r, min_target);
-    }
-
-    template <class Cache>
-    value_type range_min_from_level_cached(int d, size_type l, size_type r, value_type prefix, Cache& cache) const {
-        return range_min_from_level_impl(d, l, r, prefix, &cache);
-    }
-
-    template <class Cache>
-    value_type range_next_value_helper_cached(int d, value_type x, size_type l, size_type r, value_type prefix, Cache& cache) const {
-        return range_next_value_helper_impl(d, x, l, r, prefix, &cache);
-    }
-
 public:
-    template <class Cache>
-    value_type range_minimum_query(size_type l, size_type r, Cache& cache) const {
-        cache.seen_mask = 0;
-        cache.present_valid = 0;
-        cache.ranks_valid = 0;
-        if (cache.start_wm != this) {
-            cache.start_wm = this;
-            cache.start_cached_val = 0;
-            cache.start_all_valid = 0;
-            for (int j = 0; j < 8; ++j) cache.start_visit_cnt[j] = 0;
-        }
-        if (l > r || l >= n) {
-            cache.cached_ans = 0;
-            return 0;
-        }
-        if (r >= n) r = n - 1;
-        value_type ans = range_min_from_level_cached(0, l, r, 0, cache);
-        cache.cached_ans = ans;
-        return ans;
-    }
-
     // Range next value: smallest value >= x in [l..r]
     value_type range_next_value(value_type x, size_type l, size_type r) const {
         if (l > r || l >= n || x > max_val) return 0;
         if (r >= n) r = n - 1;
         return range_next_value_helper(0, x, l, r, 0);
-    }
-
-    // Prefix-cached range next value for monotonic/clustered consecutive leaps on [l..r]
-    template <class Cache>
-    value_type range_next_value(value_type x, size_type l, size_type r, Cache& cache) const {
-        if (l > r || l >= n || x > max_val) {
-            cache.cached_ans = 0;
-            cache.seen_mask = 0;
-            cache.present_valid = 0;
-            cache.ranks_valid = 0;
-            return 0;
-        }
-        if (r >= n) r = n - 1;
-
-        const int max_d = static_cast<int>(k_byte) - 1;
-        int start_d = 0;
-        value_type prefix = 0;
-        if (cache.cached_ans != 0) {
-            while (start_d < max_d) {
-                int shift = (k_byte - 1 - start_d) * 8;
-                uint8_t bx = (x >> shift) & 0xFF;
-                uint8_t bc = (cache.cached_ans >> shift) & 0xFF;
-                if (bx != bc) break;
-                prefix = (prefix << 8) | bx;
-                ++start_d;
-            }
-        } else {
-            cache.seen_mask = 0;
-            cache.present_valid = 0;
-            cache.ranks_valid = 0;
-            cache.l_stack[0] = l;
-            cache.r_stack[0] = r;
-        }
-
-        value_type ans = 0;
-        if (cache.cached_ans != 0 && cache.l_stack[start_d] == cache.r_stack[start_d]) {
-            ans = (x <= cache.cached_ans) ? cache.cached_ans : 0;
-        } else {
-            ans = range_next_value_helper_cached(
-                start_d, x, cache.l_stack[start_d], cache.r_stack[start_d], prefix, cache);
-        }
-        if (ans == 0 && start_d > 0) {
-            for (int d = start_d - 1; d >= 0; --d) {
-                int shift = (k_byte - 1 - d) * 8;
-                uint8_t target_b = (x >> shift) & 0xFF;
-                if (target_b < 255) {
-                    auto [next_b, next_ranks] = find_first_symbol_ge_cached(
-                        d, cache.l_stack[d], cache.r_stack[d], static_cast<uint32_t>(target_b) + 1, cache);
-                    if (next_ranks.second > next_ranks.first) {
-                        size_type n_l = byte_levels[d].C[next_b] + next_ranks.first;
-                        size_type n_r = byte_levels[d].C[next_b] + next_ranks.second - 1;
-                        value_type up_prefix = x >> (shift + 8);
-                        ans = range_min_from_level_cached(d + 1, n_l, n_r, (up_prefix << 8) | next_b, cache);
-                        break;
-                    }
-                }
-            }
-        }
-
-        cache.cached_ans = ans;
-        return ans;
     }
 
     // Stream all distinct values in [l..r] in ascending order via compile-time callback
