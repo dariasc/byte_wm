@@ -434,6 +434,17 @@ public:
                                        superblocks[sb_e_idx].count, b_e, cand_start, cand_limit);
     }
 
+    inline void prefetch_block_meta(uint8_t c, size_t idx) const {
+        if (idx == 0 || idx > n) return;
+        const size_t b_idx = idx / B_SIZE;
+        const size_t offset = idx - b_idx * B_SIZE;
+        const bool bwd = (offset > B_SIZE / 2) & ((b_idx + 1) * B_SIZE <= n);
+        const size_t tb = b_idx + static_cast<size_t>(bwd);
+        const size_t tsb = (tb * B_SIZE) / S_SIZE;
+        __builtin_prefetch(&superblocks[tsb].count[c], 0, 1);
+        __builtin_prefetch(&blocks[tb].count[c], 0, 1);
+    }
+
     inline void prefetch_rank_at(uint8_t c, size_t idx) const {
         if (idx == 0 || idx > n) return;
         const size_t b_idx = idx / B_SIZE;
@@ -2034,6 +2045,17 @@ public:
         }
         total += count_in_block_slice(b_r, 0, r - b_r * B_SIZE + 1, c);
         return total;
+    }
+
+    inline void prefetch_block_meta(uint8_t c, size_t idx) const {
+        if (idx == 0 || idx > n || c >= sigma) return;
+        const size_t b_idx = idx / B_SIZE;
+        const size_t sb_idx = idx / S_SIZE;
+        __builtin_prefetch(&superblocks[sb_idx * sigma + c], 0, 1);
+        __builtin_prefetch(&blocks[b_idx * sigma + c], 0, 1);
+        if ((b_idx + 1) * B_SIZE <= n) {
+            __builtin_prefetch(&blocks[(b_idx + 1) * sigma + c], 0, 1);
+        }
     }
 
     inline void prefetch_rank_at(uint8_t c, size_t idx) const {

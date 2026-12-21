@@ -52,13 +52,28 @@ struct leap_cache {
     uint64_t cached_ans = 0;
     uint8_t seen_mask = 0;
     uint8_t present_valid = 0;
+    uint8_t ranks_valid = 0;
+    uint8_t start_all_valid = 0;
+    uint8_t start_visit_cnt[8]{};
+    const void* start_wm = nullptr;
+    uint64_t start_cached_val = 0;
     uint64_t l_stack[12]{};
     uint64_t r_stack[12]{};
+    uint64_t start_stack[8]{};
     uint64_t present_stack[8][4]{};
+    alignas(64) uint32_t rl_stack[7][256]{};
+    alignas(64) uint32_t rr_stack[7][256]{};
+    alignas(64) uint32_t start_all[7][256]{};
 
     leap_cache() noexcept = default;
     leap_cache(const leap_cache& o) noexcept
-        : cached_ans(o.cached_ans), seen_mask(o.seen_mask), present_valid(o.present_valid) {
+        : cached_ans(o.cached_ans),
+          seen_mask(o.seen_mask),
+          present_valid(o.present_valid),
+          ranks_valid(o.ranks_valid),
+          start_all_valid(o.start_all_valid),
+          start_wm(o.start_wm),
+          start_cached_val(o.start_cached_val) {
         if (cached_ans != 0) {
             for (int i = 0; i < 12; ++i) {
                 l_stack[i] = o.l_stack[i];
@@ -69,12 +84,33 @@ struct leap_cache {
                     for (int w = 0; w < 4; ++w) present_stack[i][w] = o.present_stack[i][w];
                 }
             }
+            for (int i = 0; i < 7; ++i) {
+                if ((ranks_valid >> i) & 1U) {
+                    std::memcpy(rl_stack[i], o.rl_stack[i], sizeof(rl_stack[i]));
+                    std::memcpy(rr_stack[i], o.rr_stack[i], sizeof(rr_stack[i]));
+                }
+            }
+        }
+        if (start_cached_val != 0) {
+            for (int i = 0; i < 8; ++i) {
+                start_stack[i] = o.start_stack[i];
+                start_visit_cnt[i] = o.start_visit_cnt[i];
+            }
+            for (int i = 0; i < 7; ++i) {
+                if ((start_all_valid >> i) & 1U) {
+                    std::memcpy(start_all[i], o.start_all[i], sizeof(start_all[i]));
+                }
+            }
         }
     }
     leap_cache& operator=(const leap_cache& o) noexcept {
         cached_ans = o.cached_ans;
         seen_mask = o.seen_mask;
         present_valid = o.present_valid;
+        ranks_valid = o.ranks_valid;
+        start_all_valid = o.start_all_valid;
+        start_wm = o.start_wm;
+        start_cached_val = o.start_cached_val;
         if (cached_ans != 0) {
             for (int i = 0; i < 12; ++i) {
                 l_stack[i] = o.l_stack[i];
@@ -83,6 +119,23 @@ struct leap_cache {
             for (int i = 0; i < 8; ++i) {
                 if ((present_valid >> i) & 1U) {
                     for (int w = 0; w < 4; ++w) present_stack[i][w] = o.present_stack[i][w];
+                }
+            }
+            for (int i = 0; i < 7; ++i) {
+                if ((ranks_valid >> i) & 1U) {
+                    std::memcpy(rl_stack[i], o.rl_stack[i], sizeof(rl_stack[i]));
+                    std::memcpy(rr_stack[i], o.rr_stack[i], sizeof(rr_stack[i]));
+                }
+            }
+        }
+        if (start_cached_val != 0) {
+            for (int i = 0; i < 8; ++i) {
+                start_stack[i] = o.start_stack[i];
+                start_visit_cnt[i] = o.start_visit_cnt[i];
+            }
+            for (int i = 0; i < 7; ++i) {
+                if ((start_all_valid >> i) & 1U) {
+                    std::memcpy(start_all[i], o.start_all[i], sizeof(start_all[i]));
                 }
             }
         }
@@ -92,6 +145,11 @@ struct leap_cache {
         cached_ans = 0;
         seen_mask = 0;
         present_valid = 0;
+        ranks_valid = 0;
+        start_all_valid = 0;
+        for (int i = 0; i < 8; ++i) start_visit_cnt[i] = 0;
+        start_wm = nullptr;
+        start_cached_val = 0;
     }
 };
 
@@ -473,23 +531,28 @@ public:
         size_type cur_l, cur_r;
         if (left == right) {
             if (byte_levels[0].index.access(left) != b0) return {1, 0};
-            const size_type rl = byte_levels[0].index.rank_prefetch_next(b0, left, &byte_levels[1].index, b1, base0);
+            const size_type rl = (k_byte == 2)
+                ? byte_levels[0].index.rank_prefetch_data(b0, left, &byte_levels[1].index, base0)
+                : byte_levels[0].index.rank_prefetch_next(b0, left, &byte_levels[1].index, b1, base0);
             cur_l = base0 + rl;
             cur_r = cur_l + 1;
         } else {
-            auto [rl, rr] = byte_levels[0].index.rank_pair_prefetch_next(
-                b0, left, right + 1, &byte_levels[1].index, b1, base0);
+            auto [rl, rr] = (k_byte == 2)
+                ? byte_levels[0].index.rank_pair_prefetch_data(b0, left, right + 1, &byte_levels[1].index, base0)
+                : byte_levels[0].index.rank_pair_prefetch_next(b0, left, right + 1, &byte_levels[1].index, b1, base0);
             if (rl >= rr) return {1, 0};
             cur_l = base0 + rl;
             cur_r = base0 + rr;
         }
 
         size_type start = base0;
-        for (int l = 1; l < k_byte; ++l) {
+        const int last = k_byte - 1;
+        for (int l = 1; l < last; ++l) {
             const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
             const uint64_t base_c = byte_levels[l].C[byte];
-            const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
-            const uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
+            const auto* next_idx = &byte_levels[l + 1].index;
+            const uint8_t next_b = (val >> ((k_byte - 2 - l) * 8)) & 0xFF;
+            const bool to_leaf = (l + 1 == last);
             const size_type prev_l = cur_l;
 
             if (cur_r - cur_l == 1) {
@@ -497,14 +560,18 @@ public:
                 if (start != prev_l) {
                     byte_levels[l].index.prefetch_rank_at(byte, start);
                 }
-                const size_type rl = byte_levels[l].index.rank_prefetch_next(byte, cur_l, next_idx, next_b, base_c);
+                const size_type rl = to_leaf
+                    ? byte_levels[l].index.rank_prefetch_data(byte, cur_l, next_idx, base_c)
+                    : byte_levels[l].index.rank_prefetch_next(byte, cur_l, next_idx, next_b, base_c);
                 cur_l = base_c + rl;
                 cur_r = cur_l + 1;
             } else {
                 if (start != prev_l) {
                     byte_levels[l].index.prefetch_rank_at(byte, start);
                 }
-                auto [rl, rr] = byte_levels[l].index.rank_pair_prefetch_next(byte, cur_l, cur_r, next_idx, next_b, base_c);
+                auto [rl, rr] = to_leaf
+                    ? byte_levels[l].index.rank_pair_prefetch_data(byte, cur_l, cur_r, next_idx, base_c)
+                    : byte_levels[l].index.rank_pair_prefetch_next(byte, cur_l, cur_r, next_idx, next_b, base_c);
                 if (rl >= rr) return {1, 0};
                 cur_l = base_c + rl;
                 cur_r = base_c + rr;
@@ -512,14 +579,130 @@ public:
 
             if (start == prev_l) {
                 start = cur_l;
+            } else if (start == 0) {
+                start = base_c;
             } else {
-                start = base_c + (start == 0 ? 0 : byte_levels[l].index.rank_prefetch_next(byte, start, next_idx, next_b, base_c));
+                start = base_c + (to_leaf
+                    ? byte_levels[l].index.rank_prefetch_data(byte, start, next_idx, base_c)
+                    : byte_levels[l].index.rank_prefetch_next(byte, start, next_idx, next_b, base_c));
             }
         }
 
-        const size_type r_l = (cur_l >= start) ? (cur_l - start) : 0;
-        const size_type r_r = (cur_r >= start) ? (cur_r - start) : 0;
-        return {r_l, r_r - 1};
+        // Leaf level: use count_in_range shortcut on short buckets to avoid blocks/superblocks DRAM misses
+        const uint8_t b_last = val & 0xFF;
+        const auto& lidx = byte_levels[last].index;
+        if (cur_r - cur_l == 1) {
+            if (lidx.access(cur_l) != b_last) return {1, 0};
+            const size_type r_l = (cur_l > start) ? lidx.count_in_range(b_last, start, cur_l) : 0;
+            return {r_l, r_l};
+        }
+        if (cur_r - start <= B_SIZE) {
+            const size_type cnt = lidx.count_in_range(b_last, cur_l, cur_r);
+            if (cnt == 0) return {1, 0};
+            const size_type r_l = (cur_l > start) ? lidx.count_in_range(b_last, start, cur_l) : 0;
+            return {r_l, r_l + cnt - 1};
+        }
+        if (start != cur_l) {
+            lidx.prefetch_rank_at(b_last, start);
+        }
+        auto [rl, rr] = lidx.rank_pair(b_last, cur_l, cur_r);
+        if (rl >= rr) return {1, 0};
+        const size_type rs = (start == cur_l) ? rl : (start == 0 ? 0 : lidx.rank(b_last, start));
+        return {rl - rs, rr - rs - 1};
+    }
+
+    template <class Cache>
+    inline std::pair<size_type, size_type> backward_step(size_type left, size_type right, value_type val, Cache& cache) const {
+        if (__builtin_expect(left > right || val > max_val || n == 0, 0)) return {1, 0};
+        if (__builtin_expect(right >= n, 0)) right = n - 1;
+
+        if (cache.cached_ans != val || val == 0 || k_byte == 0) {
+            return backward_step(left, right, val);
+        }
+
+        const int last = k_byte - 1;
+        size_type cur_l = cache.l_stack[last];
+        size_type cur_r = cache.r_stack[last] + 1;
+        const uint8_t b_last = val & 0xFF;
+
+        if (k_byte == 1) {
+            if (cur_r - cur_l == 1) {
+                if (byte_levels[0].index.access(cur_l) != b_last) return {1, 0};
+                const size_type rl = byte_levels[0].index.rank(b_last, cur_l);
+                return {rl, rl};
+            }
+            auto [rl, rr] = byte_levels[0].index.rank_pair(b_last, cur_l, cur_r);
+            if (rl >= rr) return {1, 0};
+            return {rl, rr - 1};
+        }
+
+        int matched = 0;
+        if (cache.start_wm == this && cache.start_cached_val != 0) {
+            while (matched < last) {
+                const int shift = (k_byte - 1 - matched) * 8;
+                if (((val >> shift) & 0xFF) != ((cache.start_cached_val >> shift) & 0xFF)) break;
+                ++matched;
+            }
+        } else {
+            cache.start_wm = this;
+            cache.start_cached_val = 0;
+            cache.start_all_valid = 0;
+            for (int j = 0; j < last; ++j) cache.start_visit_cnt[j] = 0;
+        }
+
+        size_type start;
+        if (matched == 0) {
+            cache.start_all_valid = 0;
+            for (int j = 0; j < last; ++j) cache.start_visit_cnt[j] = 0;
+            start = byte_levels[0].C[(val >> ((k_byte - 1) * 8)) & 0xFF];
+            cache.start_stack[1] = start;
+            matched = 1;
+        } else {
+            const uint8_t keep = static_cast<uint8_t>((1U << (matched + 1)) - 1U);
+            cache.start_all_valid &= keep;
+            for (int j = matched + 1; j < last; ++j) cache.start_visit_cnt[j] = 0;
+            start = cache.start_stack[matched];
+        }
+
+        for (int l = matched; l < last; ++l) {
+            const uint8_t b = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
+            const uint64_t bc = byte_levels[l].C[b];
+            if (start == 0) {
+                start = bc;
+            } else if ((cache.start_all_valid >> l) & 1U) {
+                start = bc + cache.start_all[l][b];
+            } else if (++cache.start_visit_cnt[l] >= 4U) {
+                byte_levels[l].index.rank_all_at(start, cache.start_all[l]);
+                cache.start_all_valid |= static_cast<uint8_t>(1U << l);
+                start = bc + cache.start_all[l][b];
+            } else {
+                const auto* next_idx = (l + 1 < last) ? &byte_levels[l + 1].index : nullptr;
+                const uint8_t next_b = (l + 1 < last) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
+                start = bc + byte_levels[l].index.rank_prefetch_next(b, start, next_idx, next_b, bc);
+            }
+            cache.start_stack[l + 1] = start;
+        }
+        cache.start_cached_val = val;
+
+        const auto& lidx = byte_levels[last].index;
+        if (cur_r - cur_l == 1) {
+            if (lidx.access(cur_l) != b_last) return {1, 0};
+            const size_type r_l = (cur_l > start) ? lidx.count_in_range(b_last, start, cur_l) : 0;
+            return {r_l, r_l};
+        }
+        if (cur_r - start <= B_SIZE) {
+            const size_type cnt = lidx.count_in_range(b_last, cur_l, cur_r);
+            if (cnt == 0) return {1, 0};
+            const size_type r_l = (cur_l > start) ? lidx.count_in_range(b_last, start, cur_l) : 0;
+            return {r_l, r_l + cnt - 1};
+        }
+        if (start != cur_l) {
+            lidx.prefetch_rank_at(b_last, start);
+        }
+        auto [rl, rr] = lidx.rank_pair(b_last, cur_l, cur_r);
+        if (rl >= rr) return {1, 0};
+        const size_type rs = (start == cur_l) ? rl : (start == 0 ? 0 : lidx.rank(b_last, start));
+        return {rl - rs, rr - rs - 1};
     }
 
     template <class Cache>
@@ -534,47 +717,47 @@ public:
         const int last = k_byte - 1;
         size_type cur_l = cache.l_stack[last];
         size_type cur_r = cache.r_stack[last] + 1;
-        const uint8_t byte = val & 0xFF;
-        const uint64_t base_c = byte_levels[last].C[byte];
+        const uint8_t b_last = val & 0xFF;
 
         if (k_byte == 1) {
             if (cur_r - cur_l == 1) {
-                if (byte_levels[0].index.access(cur_l) != byte) return {1, 0};
-                const size_type rl = byte_levels[0].index.rank(byte, cur_l);
+                if (byte_levels[0].index.access(cur_l) != b_last) return {1, 0};
+                const size_type rl = byte_levels[0].index.rank(b_last, cur_l);
                 return {rl, rl};
             }
-            auto [rl, rr] = byte_levels[0].index.rank_pair(byte, cur_l, cur_r);
+            auto [rl, rr] = byte_levels[0].index.rank_pair(b_last, cur_l, cur_r);
             if (rl >= rr) return {1, 0};
             return {rl, rr - 1};
         }
 
         size_type start = byte_levels[0].C[(val >> ((k_byte - 1) * 8)) & 0xFF];
-        const uint8_t b1 = (val >> ((k_byte - 2) * 8)) & 0xFF;
-        byte_levels[1].index.prefetch_rank_at(b1, start);
-
-        if (cur_r - cur_l == 1) {
-            if (byte_levels[last].index.access(cur_l) != byte) return {1, 0};
-            const size_type rl = byte_levels[last].index.rank(byte, cur_l);
-            cur_l = base_c + rl;
-            cur_r = cur_l + 1;
-        } else {
-            auto [rl, rr] = byte_levels[last].index.rank_pair(byte, cur_l, cur_r);
-            if (rl >= rr) return {1, 0};
-            cur_l = base_c + rl;
-            cur_r = base_c + rr;
-        }
-
-        for (int l = 1; l < k_byte; ++l) {
+        for (int l = 1; l < last; ++l) {
             const uint8_t b = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
             const uint64_t bc = byte_levels[l].C[b];
-            const auto* next_idx = (l + 1 < k_byte) ? &byte_levels[l + 1].index : nullptr;
-            const uint8_t next_b = (l + 1 < k_byte) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
+            const auto* next_idx = (l + 1 < last) ? &byte_levels[l + 1].index : nullptr;
+            const uint8_t next_b = (l + 1 < last) ? ((val >> ((k_byte - 2 - l) * 8)) & 0xFF) : 0;
             start = bc + (start == 0 ? 0 : byte_levels[l].index.rank_prefetch_next(b, start, next_idx, next_b, bc));
         }
 
-        const size_type r_l = (cur_l >= start) ? (cur_l - start) : 0;
-        const size_type r_r = (cur_r >= start) ? (cur_r - start) : 0;
-        return {r_l, r_r - 1};
+        const auto& lidx = byte_levels[last].index;
+        if (cur_r - cur_l == 1) {
+            if (lidx.access(cur_l) != b_last) return {1, 0};
+            const size_type r_l = (cur_l > start) ? lidx.count_in_range(b_last, start, cur_l) : 0;
+            return {r_l, r_l};
+        }
+        if (cur_r - start <= B_SIZE) {
+            const size_type cnt = lidx.count_in_range(b_last, cur_l, cur_r);
+            if (cnt == 0) return {1, 0};
+            const size_type r_l = (cur_l > start) ? lidx.count_in_range(b_last, start, cur_l) : 0;
+            return {r_l, r_l + cnt - 1};
+        }
+        if (start != cur_l) {
+            lidx.prefetch_rank_at(b_last, start);
+        }
+        auto [rl, rr] = lidx.rank_pair(b_last, cur_l, cur_r);
+        if (rl >= rr) return {1, 0};
+        const size_type rs = (start == cur_l) ? rl : (start == 0 ? 0 : lidx.rank(b_last, start));
+        return {rl - rs, rr - rs - 1};
     }
 
     inline uint32_t find_symbol_ge_no_rank(int l_byte, size_type l, size_type r, uint32_t min_target) const {
@@ -614,6 +797,13 @@ public:
 
     inline std::pair<uint8_t, std::pair<size_type, size_type>> find_first_symbol_ge(
         int l_byte, size_type l, size_type r, uint32_t min_target) const {
+        if (min_target < 256 && (r / B_SIZE) <= (l / B_SIZE) + 1) {
+            const uint8_t mt = static_cast<uint8_t>(min_target);
+            byte_levels[l_byte].index.prefetch_block_meta(mt, l);
+            if (l / B_SIZE != r / B_SIZE && (r - l) > 128) {
+                byte_levels[l_byte].index.prefetch_block_meta(mt, r + 1);
+            }
+        }
         uint32_t best_b = find_symbol_ge_no_rank(l_byte, l, r, min_target);
         if (best_b < 256) {
             uint8_t b = static_cast<uint8_t>(best_b);
@@ -639,7 +829,8 @@ private:
             uint8_t b = byte_levels[ld].index.access(idx);
             res = (res << 8) | b;
             if (ld + 1 < k_byte) {
-                idx = byte_levels[ld].C[b] + byte_levels[ld].index.rank(b, idx);
+                const uint64_t bc = byte_levels[ld].C[b];
+                idx = bc + byte_levels[ld].index.rank_prefetch_data(b, idx, &byte_levels[ld + 1].index, bc);
             }
         }
         return res;
@@ -683,7 +874,8 @@ private:
                 }
                 res = (res << 8) | b;
                 if (ld + 1 < k_byte) {
-                    idx = byte_levels[ld].C[b] + byte_levels[ld].index.rank(b, idx);
+                    const uint64_t bc = byte_levels[ld].C[b];
+                    idx = bc + byte_levels[ld].index.rank_prefetch_data(b, idx, &byte_levels[ld + 1].index, bc);
                 }
             }
             return res;
@@ -946,18 +1138,86 @@ private:
         return find_symbol_ge_no_rank(d, l, r, min_target);
     }
 
+    static inline void build_present_from_ranks(
+        const uint32_t rl[256], const uint32_t rr[256], uint64_t pm[4]) noexcept {
+        pm[0] = pm[1] = pm[2] = pm[3] = 0;
+#if defined(BYTE_WM_USE_SSE4)
+        for (int c = 0; c < 256; c += 4) {
+            __m128i vl = _mm_load_si128(reinterpret_cast<const __m128i*>(rl + c));
+            __m128i vr = _mm_load_si128(reinterpret_cast<const __m128i*>(rr + c));
+            uint64_t m4 = (~static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vl, vr))))) & 0xFU;
+            pm[c >> 6] |= (m4 << (c & 63));
+        }
+#elif defined(BYTE_WM_USE_AVX512)
+        for (int c = 0; c < 256; c += 16) {
+            __m512i vl = _mm512_load_si512(reinterpret_cast<const void*>(rl + c));
+            __m512i vr = _mm512_load_si512(reinterpret_cast<const void*>(rr + c));
+            uint64_t m16 = static_cast<uint64_t>(_mm512_cmpneq_epi32_mask(vl, vr));
+            pm[c >> 6] |= (m16 << (c & 63));
+        }
+#else
+        for (int c = 0; c < 256; c += 8) {
+            __m256i vl = _mm256_load_si256(reinterpret_cast<const __m256i*>(rl + c));
+            __m256i vr = _mm256_load_si256(reinterpret_cast<const __m256i*>(rr + c));
+            uint64_t m8 = (~static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vl, vr))))) & 0xFFU;
+            pm[c >> 6] |= (m8 << (c & 63));
+        }
+#endif
+    }
+
     template <class Cache>
     inline std::pair<uint8_t, std::pair<size_type, size_type>> find_first_symbol_ge_cached(
         int d, size_type l, size_type r, uint32_t min_target, Cache& cache) const {
-        uint32_t best_b = find_symbol_ge_cached(d, l, r, min_target, cache);
-        if (best_b < 256) {
-            uint8_t b = static_cast<uint8_t>(best_b);
-            const auto* next_idx = (d + 1 < k_byte) ? &byte_levels[d + 1].index : nullptr;
-            auto [rl, rr] = byte_levels[d].index.rank_pair_prefetch_data(
-                b, l, r + 1, next_idx, byte_levels[d].C[b]);
-            return {b, {rl, rr}};
+        if (min_target >= 256 || l > r) return {255, {0, 0}};
+
+        if ((cache.ranks_valid >> d) & 1U) {
+            uint32_t best_b = next_bit_ge(cache.present_stack[d], min_target);
+            if (best_b < 256) {
+                uint8_t b = static_cast<uint8_t>(best_b);
+                uint64_t rl = cache.rl_stack[d][b];
+                uint64_t rr = cache.rr_stack[d][b];
+                if (d + 1 < k_byte) {
+                    byte_levels[d + 1].index.prefetch_data_at(byte_levels[d].C[b] + rl);
+                }
+                return {b, {rl, rr}};
+            }
+            return {255, {0, 0}};
         }
-        return {255, {0, 0}};
+
+        if ((cache.seen_mask >> d) & 1U) {
+            // Multi-block interval: collect_present_bytes already reads all 256 block counts,
+            // so upgrading to rank_pair_all amortizes immediately.
+            // Short (<= 2 block) interval: keep lightweight present-bitmask + single rank_pair.
+            if ((r / B_SIZE) > (l / B_SIZE) + 1) {
+                uint32_t* rl_all = cache.rl_stack[d];
+                uint32_t* rr_all = cache.rr_stack[d];
+                byte_levels[d].index.rank_pair_all(l, r + 1, rl_all, rr_all);
+                build_present_from_ranks(rl_all, rr_all, cache.present_stack[d]);
+                cache.present_valid |= static_cast<uint8_t>(1U << d);
+                cache.ranks_valid |= static_cast<uint8_t>(1U << d);
+                uint32_t best_b = next_bit_ge(cache.present_stack[d], min_target);
+                if (best_b < 256) {
+                    uint8_t b = static_cast<uint8_t>(best_b);
+                    if (d + 1 < k_byte) {
+                        byte_levels[d + 1].index.prefetch_data_at(byte_levels[d].C[b] + rl_all[b]);
+                    }
+                    return {b, {rl_all[b], rr_all[b]}};
+                }
+                return {255, {0, 0}};
+            }
+            uint32_t best_b = find_symbol_ge_cached(d, l, r, min_target, cache);
+            if (best_b < 256) {
+                uint8_t b = static_cast<uint8_t>(best_b);
+                const auto* next_idx = (d + 1 < k_byte) ? &byte_levels[d + 1].index : nullptr;
+                auto [rl, rr] = byte_levels[d].index.rank_pair_prefetch_data(
+                    b, l, r + 1, next_idx, byte_levels[d].C[b]);
+                return {b, {rl, rr}};
+            }
+            return {255, {0, 0}};
+        }
+
+        cache.seen_mask |= static_cast<uint8_t>(1U << d);
+        return find_first_symbol_ge(d, l, r, min_target);
     }
 
     template <class Cache>
@@ -968,6 +1228,7 @@ private:
             uint8_t keep = static_cast<uint8_t>((1U << l_byte) - 1U);
             cache.seen_mask &= keep;
             cache.present_valid &= keep;
+            cache.ranks_valid &= keep;
             cache.l_stack[l_byte] = l;
             cache.r_stack[l_byte] = r;
             if (l == r) {
@@ -978,7 +1239,8 @@ private:
                     uint8_t b = byte_levels[ld].index.access(idx);
                     res = (res << 8) | b;
                     if (ld + 1 < k_byte) {
-                        idx = byte_levels[ld].C[b] + byte_levels[ld].index.rank(b, idx);
+                        const uint64_t bc = byte_levels[ld].C[b];
+                        idx = bc + byte_levels[ld].index.rank_prefetch_data(b, idx, &byte_levels[ld + 1].index, bc);
                     }
                 }
                 return res;
@@ -1018,7 +1280,8 @@ private:
                 }
                 res = (res << 8) | b;
                 if (ld + 1 < k_byte) {
-                    idx = byte_levels[ld].C[b] + byte_levels[ld].index.rank(b, idx);
+                    const uint64_t bc = byte_levels[ld].C[b];
+                    idx = bc + byte_levels[ld].index.rank_prefetch_data(b, idx, &byte_levels[ld + 1].index, bc);
                 }
             }
             return res;
@@ -1041,6 +1304,7 @@ private:
                 uint8_t keep = static_cast<uint8_t>((1U << (d + 1)) - 1U);
                 cache.seen_mask &= keep;
                 cache.present_valid &= keep;
+                cache.ranks_valid &= keep;
             }
             value_type ans = range_next_value_helper_cached(d + 1, x, next_l, next_r, (prefix << 8) | target_b, cache);
             if (ans != 0) return ans;
@@ -1066,6 +1330,13 @@ public:
     value_type range_minimum_query(size_type l, size_type r, Cache& cache) const {
         cache.seen_mask = 0;
         cache.present_valid = 0;
+        cache.ranks_valid = 0;
+        if (cache.start_wm != this) {
+            cache.start_wm = this;
+            cache.start_cached_val = 0;
+            cache.start_all_valid = 0;
+            for (int j = 0; j < 8; ++j) cache.start_visit_cnt[j] = 0;
+        }
         if (l > r || l >= n) {
             cache.cached_ans = 0;
             return 0;
@@ -1090,6 +1361,7 @@ public:
             cache.cached_ans = 0;
             cache.seen_mask = 0;
             cache.present_valid = 0;
+            cache.ranks_valid = 0;
             return 0;
         }
         if (r >= n) r = n - 1;
@@ -1109,6 +1381,7 @@ public:
         } else {
             cache.seen_mask = 0;
             cache.present_valid = 0;
+            cache.ranks_valid = 0;
             cache.l_stack[0] = l;
             cache.r_stack[0] = r;
         }
