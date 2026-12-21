@@ -729,7 +729,7 @@ public:
     }
 
     template <class OnBase>
-    BYTE_WM_ALWAYS_INLINE uint32_t rank_impl(uint8_t c, size_t idx, OnBase&& on_base) const {
+    inline uint32_t rank_impl(uint8_t c, size_t idx, OnBase&& on_base) const {
         if (__builtin_expect(idx == 0 || n == 0 || c >= sigma, 0)) return 0;
         if (__builtin_expect(idx > n, 0)) idx = n;
 
@@ -818,7 +818,7 @@ public:
     }
 
     template <int Loc, bool PrefetchData, bool SecondLine>
-    BYTE_WM_ALWAYS_INLINE void prefetch_rank_impl(uint8_t c, size_t idx) const {
+    inline void prefetch_rank_impl(uint8_t c, size_t idx) const {
         if (idx == 0 || idx > n || c >= sigma) return;
         const size_t b_idx = idx / B_SIZE;
         const size_t sb_idx = idx / S_SIZE;
@@ -873,7 +873,7 @@ public:
     }
 
     template <class FirstFn, class SecondFn>
-    BYTE_WM_ALWAYS_INLINE std::pair<size_t, size_t> rank_pair_impl(
+    inline std::pair<size_t, size_t> rank_pair_impl(
         uint8_t c, size_t l, size_t r_plus_1, FirstFn&& first_fn, SecondFn&& second_fn) const {
         if (__builtin_expect(n == 0 || c >= sigma, 0)) return {0, 0};
         if (r_plus_1 > n) r_plus_1 = n;
