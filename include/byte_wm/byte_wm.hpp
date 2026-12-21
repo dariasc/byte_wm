@@ -247,12 +247,22 @@ public:
             b0, pos, &byte_levels[1].index, b1, base0);
         if (idx == start) return 0;
 
-        for (int l = 1; l < k_byte - 1; ++l) {
+        for (int l = 1; l < k_byte - 2; ++l) {
             const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
             const uint64_t base_c = byte_levels[l].C[byte];
             const auto* next_idx = &byte_levels[l + 1].index;
             const uint8_t next_b = (val >> ((k_byte - 2 - l) * 8)) & 0xFF;
             auto [rs, ri] = byte_levels[l].index.rank_pair_prefetch_next(byte, start, idx, next_idx, next_b, base_c);
+            start = base_c + rs;
+            idx = base_c + ri;
+            if (idx == start) return 0;
+        }
+        if (k_byte >= 3) {
+            const int l = k_byte - 2;
+            const uint8_t byte = (val >> 8) & 0xFF;
+            const uint64_t base_c = byte_levels[l].C[byte];
+            const auto* next_idx = &byte_levels[l + 1].index;
+            auto [rs, ri] = byte_levels[l].index.rank_pair_prefetch_data(byte, start, idx, next_idx, base_c);
             start = base_c + rs;
             idx = base_c + ri;
             if (idx == start) return 0;
@@ -276,12 +286,22 @@ public:
             return byte_levels[0].index.select(b0, k_occ);
         }
 
-        for (int l = 1; l < k_byte - 1; ++l) {
+        for (int l = 1; l < k_byte - 2; ++l) {
             const uint8_t byte = (val >> ((k_byte - 1 - l) * 8)) & 0xFF;
             const uint64_t base_c = byte_levels[l].C[byte];
             const auto* next_idx = &byte_levels[l + 1].index;
             const uint8_t next_b = (val >> ((k_byte - 2 - l) * 8)) & 0xFF;
             auto [rs, re] = byte_levels[l].index.rank_pair_prefetch_next(byte, start, end, next_idx, next_b, base_c);
+            start = base_c + rs;
+            end = base_c + re;
+            if (__builtin_expect(k_occ >= end - start, 0)) return n;
+        }
+        if (k_byte >= 3) {
+            const int l = k_byte - 2;
+            const uint8_t byte = (val >> 8) & 0xFF;
+            const uint64_t base_c = byte_levels[l].C[byte];
+            const auto* next_idx = &byte_levels[l + 1].index;
+            auto [rs, re] = byte_levels[l].index.rank_pair_prefetch_data(byte, start, end, next_idx, base_c);
             start = base_c + rs;
             end = base_c + re;
             if (__builtin_expect(k_occ >= end - start, 0)) return n;

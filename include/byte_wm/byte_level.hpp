@@ -174,8 +174,8 @@ public:
 
         if (offset > B_SIZE / 2 && (b_idx + 1) * B_SIZE <= n) {
             const uint8_t* ptr = data.data() + idx;
-            __builtin_prefetch(ptr, 0, 0);
-            __builtin_prefetch(ptr + 64, 0, 0);
+            __builtin_prefetch(ptr, 0, 1);
+            __builtin_prefetch(ptr + 64, 0, 1);
             size_t next_b = b_idx + 1;
             size_t next_pos = next_b * B_SIZE;
             uint32_t total = superblocks[next_pos / S_SIZE].count[c] + blocks[next_b].count[c];
@@ -183,8 +183,8 @@ public:
         }
 
         const uint8_t* ptr = data.data() + block_start;
-        __builtin_prefetch(ptr, 0, 0);
-        __builtin_prefetch(ptr + 64, 0, 0);
+        __builtin_prefetch(ptr, 0, 1);
+        __builtin_prefetch(ptr + 64, 0, 1);
         uint32_t total = superblocks[idx / S_SIZE].count[c] + blocks[b_idx].count[c];
         return total + count_bytes(ptr, offset, c);
     }
@@ -236,8 +236,8 @@ public:
             if (next_idx) {
                 const uint64_t est = cur_C + total;
                 if (est <= next_idx->n) {
-                    __builtin_prefetch(next_idx->data.data() + est, 0, 0);
-                    __builtin_prefetch(next_idx->data.data() + est + 64, 0, 0);
+                    __builtin_prefetch(next_idx->data.data() + est, 0, 1);
+                    __builtin_prefetch(next_idx->data.data() + est + 64, 0, 1);
                 }
             }
         };
@@ -945,12 +945,12 @@ public:
     }
 
     inline void prefetch_data_at(size_t pos) const {
-        if (pos < n) __builtin_prefetch(data.data() + pos, 0, 0);
+        if (pos < n) __builtin_prefetch(data.data() + pos, 0, 1);
     }
 
     inline void prefetch_payload_at(size_t pos, bool is_range) const {
         if (pos < n) {
-            __builtin_prefetch(data.data() + pos, 0, 0);
+            __builtin_prefetch(data.data() + pos, 0, 1);
             if (is_range) __builtin_prefetch(&blocks[pos / B_SIZE], 0, 1);
         }
     }
@@ -962,8 +962,8 @@ public:
             const size_t offset = pos - b_idx * B_SIZE;
             const bool backward = (offset > B_SIZE / 2 && (b_idx + 1) * B_SIZE <= n);
             const uint8_t* dp = backward ? (data.data() + pos) : (data.data() + b_idx * B_SIZE);
-            __builtin_prefetch(dp, 0, 0);
-            __builtin_prefetch(dp + 64, 0, 0);
+            __builtin_prefetch(dp, 0, 1);
+            __builtin_prefetch(dp + 64, 0, 1);
             __builtin_prefetch(&blocks[backward ? b_idx + 1 : b_idx], 0, 1);
         };
         pf(l);
@@ -1909,7 +1909,7 @@ public:
         const size_t sb_idx = idx / S_SIZE;
         const uint16_t meta = blk_rel_meta[b_idx];
         const uint8_t* blk_ptr_p = payload.data() + sb_payload_off[sb_idx] + (meta & 0xFFF8U);
-        __builtin_prefetch(blk_ptr_p, 0, 0);
+        __builtin_prefetch(blk_ptr_p, 0, 1);
         const uint32_t sb_val = superblocks[sb_idx * sigma + c];
         const uint32_t base = sb_val + blocks[b_idx * sigma + c];
         if (offset == 0) return base;
@@ -1941,7 +1941,7 @@ public:
 
         const uint16_t meta = blk_rel_meta[b_idx];
         const uint8_t* blk_ptr_p = payload.data() + sb_payload_off[sb_idx] + (meta & 0xFFF8U);
-        __builtin_prefetch(blk_ptr_p, 0, 0);
+        __builtin_prefetch(blk_ptr_p, 0, 1);
 
         const uint32_t sb_val = superblocks[sb_idx * sigma + c];
         const uint32_t base = sb_val + blocks[b_idx * sigma + c];
@@ -1978,7 +1978,7 @@ public:
 
         const uint16_t meta = blk_rel_meta[b_idx];
         const uint8_t* blk_ptr_p = payload.data() + sb_payload_off[sb_idx] + (meta & 0xFFF8U);
-        __builtin_prefetch(blk_ptr_p, 0, 0);
+        __builtin_prefetch(blk_ptr_p, 0, 1);
 
         const uint32_t sb_val = superblocks[sb_idx * sigma + c];
         const uint32_t base = sb_val + blocks[b_idx * sigma + c];
@@ -2983,9 +2983,9 @@ public:
         if (pos < n) {
             const size_t blk = pos / B_SIZE;
             const uint8_t* p = block_begin(blk);
-            __builtin_prefetch(p, 0, 0);
+            __builtin_prefetch(p, 0, 1);
             if (block_mode(blk) == MODE_RAW) {
-                __builtin_prefetch(p + (pos & (B_SIZE - 1)), 0, 0);
+                __builtin_prefetch(p + (pos & (B_SIZE - 1)), 0, 1);
             }
             if (is_range) {
                 __builtin_prefetch(blk_ptr(blk), 0, 1);
