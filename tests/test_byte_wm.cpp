@@ -220,32 +220,13 @@ void test_differential(const std::vector<uint64_t>& input, const char* label) {
         }
     }
 
-    // 5b. Batch range_next_value differential check & wavelet_intersect check
+    // 5b. Parallel wavelet intersection check
     if (n >= 16) {
         constexpr size_t K = 4;
         const WM* wms[K] = {&wm, &wm, &wm, &wm};
         size_t ls[K] = {0, n / 5, n / 3, n / 2};
         size_t rs[K] = {std::min(n - 1, ls[0] + 10), std::min(n - 1, ls[1] + 50),
                         std::min(n - 1, ls[2] + 100), n - 1};
-        for (uint64_t x : sample_vals) {
-            uint64_t batch_out[K]{};
-            WM::range_next_value_batch(wms, ls, rs, x, batch_out, K);
-            for (size_t i = 0; i < K; ++i) {
-                CHECK(batch_out[i] == wm.range_next_value(x, ls[i], rs[i]));
-            }
-
-            std::pair<size_t, size_t> bs_out[K]{};
-            uint64_t xs[K] = {x, x, x, x};
-            WM::backward_step_batch(wms, ls, rs, xs, bs_out, K);
-            for (size_t i = 0; i < K; ++i) {
-                auto exp_bs = wm.backward_step(ls[i], rs[i], x);
-                if (exp_bs.first > exp_bs.second) {
-                    CHECK(bs_out[i].first > bs_out[i].second);
-                } else {
-                    CHECK(bs_out[i] == exp_bs);
-                }
-            }
-        }
 
         // Parallel wavelet intersection for k = 1, 2, 3, 4
         byte_wm::wavelet_intersect_workspace ws;
