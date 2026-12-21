@@ -16,6 +16,29 @@
 #include <utility>
 #include <vector>
 
+#if defined(BYTE_WM_USE_SSE4)
+#if defined(__clang__)
+#pragma clang attribute push (__attribute__((target("sse4.1,popcnt"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("sse4.1,popcnt")
+#endif
+#elif defined(BYTE_WM_USE_AVX512)
+#if defined(__clang__)
+#pragma clang attribute push (__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt")
+#endif
+#else
+#if defined(__clang__)
+#pragma clang attribute push (__attribute__((target("avx2,bmi2"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("avx2,bmi2")
+#endif
+#endif
+
 namespace byte_wm {
 
 struct wavelet_intersect_workspace {
@@ -376,5 +399,11 @@ bool for_each_wavelet_intersect_with_ranks(const WM* const* wms, const uint64_t*
 }
 
 } // namespace byte_wm
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 
 #endif // BYTE_WM_WAVELET_INTERSECT_HPP
