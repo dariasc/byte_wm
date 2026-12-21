@@ -1156,56 +1156,6 @@ public:
     size_t space_bytes() const {
         return data.size() + superblocks.size() * sizeof(Superblock) + blocks.size() * sizeof(Block);
     }
-
-    static BYTE_WM_ALWAYS_INLINE void scan_avx2_8buckets(const uint8_t* ptr, size_t len, size_t shift,
-                                                     size_t num_buckets, uint64_t* res) {
-        simd::scan_8buckets(ptr, len, shift, num_buckets, res);
-    }
-
-    inline void count_buckets_in_slice(size_t left, size_t right, size_t shift,
-                                       size_t num_buckets, uint64_t* res) const {
-        if (__builtin_expect(left > right || n == 0, 0)) return;
-        const uint8_t* ptr = data.data();
-        const uint64_t len = right - left + 1;
-        if (len < 2 * B_SIZE) {
-            scan_avx2_8buckets(ptr + left, len, shift, num_buckets, res);
-            return;
-        }
-
-        const size_t b_start = (left + B_SIZE - 1) / B_SIZE;
-        const size_t b_end = (right + 1) / B_SIZE;
-        scan_avx2_8buckets(ptr + left, b_start * B_SIZE - left, shift, num_buckets, res);
-        scan_avx2_8buckets(ptr + b_end * B_SIZE, right + 1 - b_end * B_SIZE, shift, num_buckets, res);
-
-        if (b_end > b_start) {
-            const size_t sb_start = (b_start * B_SIZE) / S_SIZE;
-            const size_t sb_end = (b_end * B_SIZE) / S_SIZE;
-            const size_t limit = std::min<size_t>(8, num_buckets);
-            simd::add_bucket_counts(superblocks[sb_start].count, blocks[b_start].count,
-                                    superblocks[sb_end].count, blocks[b_end].count,
-                                    shift, limit, res);
-        }
-    }
-
-    inline void count_histogram_in_slice(size_t left, size_t right, uint32_t counts[256]) const {
-        if (__builtin_expect(left > right || n == 0, 0)) return;
-        const uint64_t len = right - left + 1;
-        const uint8_t* ptr = data.data();
-        if (len < 2 * B_SIZE) {
-            for (uint64_t i = left; i <= right; ++i) counts[ptr[i]]++;
-            return;
-        }
-        const size_t b_start = (left + B_SIZE - 1) / B_SIZE;
-        const size_t b_end = (right + 1) / B_SIZE;
-        for (size_t i = left; i < b_start * B_SIZE; ++i) counts[ptr[i]]++;
-        for (size_t i = b_end * B_SIZE; i <= right; ++i) counts[ptr[i]]++;
-        if (b_end > b_start) {
-            const size_t sb_start = (b_start * B_SIZE) / S_SIZE;
-            const size_t sb_end = (b_end * B_SIZE) / S_SIZE;
-            simd::add_histogram_diff(superblocks[sb_start].count, blocks[b_start].count,
-                                     superblocks[sb_end].count, blocks[b_end].count, counts);
-        }
-    }
 };
 
 // =============================================================================
@@ -2564,50 +2514,6 @@ public:
             }
         }
         return k;
-    }
-
-    inline void count_histogram_in_slice(size_t left, size_t right, uint32_t counts[256]) const {
-        if (__builtin_expect(left > right || n == 0, 0)) return;
-        if (right >= n) right = n - 1;
-        if (left > right) return;
-
-        const size_t b_l = left / B_SIZE;
-        const size_t b_r = right / B_SIZE;
-        if (b_l == b_r) {
-            accumulate_block_hist(b_l, left - b_l * B_SIZE, right - b_l * B_SIZE + 1, counts);
-            return;
-        }
-
-        const size_t b_start = (left + B_SIZE - 1) / B_SIZE;
-        const size_t b_end = (right + 1) / B_SIZE;
-        if (left < b_start * B_SIZE) {
-            accumulate_block_hist(b_l, left - b_l * B_SIZE, B_SIZE, counts);
-        }
-        if (b_end * B_SIZE <= right) {
-            accumulate_block_hist(b_r, 0, right - b_r * B_SIZE + 1, counts);
-        }
-
-        if (b_end > b_start) {
-            const uint32_t* sb_s = sb_ptr((b_start * B_SIZE) / S_SIZE);
-            const uint32_t* sb_e = sb_ptr((b_end * B_SIZE) / S_SIZE);
-            const uint16_t* b_s = blk_ptr(b_start);
-            const uint16_t* b_e = blk_ptr(b_end);
-            for (uint32_t c = 0; c < sigma; ++c) {
-                counts[c] += (sb_e[c] + b_e[c]) - (sb_s[c] + b_s[c]);
-            }
-        }
-    }
-
-    inline void count_buckets_in_slice(size_t left, size_t right, size_t shift,
-                                       size_t num_buckets, uint64_t* res) const {
-        if (__builtin_expect(left > right || n == 0 || num_buckets == 0, 0)) return;
-        uint32_t counts[256] = {};
-        count_histogram_in_slice(left, right, counts);
-        const size_t limit = std::min<size_t>(8, num_buckets);
-        for (uint32_t c = 0; c < sigma; ++c) {
-            size_t part = c >> shift;
-            if (part < limit) res[part] += counts[c];
-        }
     }
 
     inline bool exists_in_block_slice(size_t b, size_t s, size_t e, uint8_t c) const {
