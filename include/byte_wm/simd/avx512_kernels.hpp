@@ -343,37 +343,22 @@ static BYTE_WM_SIMD_INLINE uint32_t exists_multi_slice(const uint8_t* ptr, size_
     return found_mask;
 }
 
-static BYTE_WM_SIMD_INLINE void pack_seen_mask(const uint8_t seen[256], uint64_t present[4]) {
+template <bool Or>
+static BYTE_WM_SIMD_INLINE void pack_seen_mask_impl(const uint8_t seen[256], uint64_t present[4]) {
     const __m512i zero = _mm512_setzero_si512();
-    present[0] = _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 0), zero);
-    present[1] = _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 64), zero);
-    present[2] = _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 128), zero);
-    present[3] = _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 192), zero);
+    for (int w = 0; w < 4; ++w) {
+        uint64_t bits = _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + w * 64), zero);
+        if constexpr (Or) present[w] |= bits;
+        else present[w] = bits;
+    }
+}
+
+static BYTE_WM_SIMD_INLINE void pack_seen_mask(const uint8_t seen[256], uint64_t present[4]) {
+    pack_seen_mask_impl<false>(seen, present);
 }
 
 static BYTE_WM_SIMD_INLINE void pack_seen_mask_or(const uint8_t seen[256], uint64_t present[4]) {
-    const __m512i zero = _mm512_setzero_si512();
-    present[0] |= _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 0), zero);
-    present[1] |= _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 64), zero);
-    present[2] |= _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 128), zero);
-    present[3] |= _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(seen + 192), zero);
-}
-
-static BYTE_WM_SIMD_INLINE bool intersect_mask256(uint64_t common[4], const uint64_t other[4]) {
-    __m256i vc = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(common)),
-                                  _mm256_loadu_si256(reinterpret_cast<const __m256i*>(other)));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(common), vc);
-    return !_mm256_testz_si256(vc, vc);
-}
-
-static BYTE_WM_SIMD_INLINE bool compute_missing_mask256(const uint64_t common[4], const uint64_t block_present[4],
-                                                        uint64_t miss_arr[4]) {
-    __m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(common));
-    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block_present));
-    __m256i missing = _mm256_andnot_si256(vb, vc);
-    if (_mm256_testz_si256(missing, missing)) return true;
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(miss_arr), missing);
-    return false;
+    pack_seen_mask_impl<true>(seen, present);
 }
 
 static BYTE_WM_SIMD_INLINE void collect_diff_mask16(const uint16_t* b_s, const uint16_t* b_e,

@@ -184,7 +184,8 @@ static BYTE_WM_SIMD_INLINE uint32_t exists_multi_slice(const uint8_t* ptr, size_
     return found_mask;
 }
 
-static BYTE_WM_SIMD_INLINE void pack_seen_mask(const uint8_t seen[256], uint64_t present[4]) {
+template <bool Or>
+static BYTE_WM_SIMD_INLINE void pack_seen_mask_impl(const uint8_t seen[256], uint64_t present[4]) {
     const __m128i zero = _mm_setzero_si128();
     for (int w = 0; w < 4; ++w) {
         uint64_t m = 0;
@@ -193,21 +194,17 @@ static BYTE_WM_SIMD_INLINE void pack_seen_mask(const uint8_t seen[256], uint64_t
             uint64_t mj = (~static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)))) & 0xFFFFU;
             m |= mj << (j * 16);
         }
-        present[w] = m;
+        if constexpr (Or) present[w] |= m;
+        else present[w] = m;
     }
 }
 
+static BYTE_WM_SIMD_INLINE void pack_seen_mask(const uint8_t seen[256], uint64_t present[4]) {
+    pack_seen_mask_impl<false>(seen, present);
+}
+
 static BYTE_WM_SIMD_INLINE void pack_seen_mask_or(const uint8_t seen[256], uint64_t present[4]) {
-    const __m128i zero = _mm_setzero_si128();
-    for (int w = 0; w < 4; ++w) {
-        uint64_t m = 0;
-        for (int j = 0; j < 4; ++j) {
-            __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(seen + w * 64 + j * 16));
-            uint64_t mj = (~static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)))) & 0xFFFFU;
-            m |= mj << (j * 16);
-        }
-        present[w] |= m;
-    }
+    pack_seen_mask_impl<true>(seen, present);
 }
 
 static BYTE_WM_SIMD_INLINE bool intersect_mask256(uint64_t common[4], const uint64_t other[4]) {

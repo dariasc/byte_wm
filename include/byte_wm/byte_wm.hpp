@@ -23,28 +23,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(BYTE_WM_USE_SSE4)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("sse4.1,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("sse4.1,popcnt")
-#endif
-#elif defined(BYTE_WM_USE_AVX512)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt")
-#endif
-#else
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx2,bmi2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx2,bmi2")
-#endif
-#endif
+#include <byte_wm/simd/target_push.hpp>
 
 namespace byte_wm {
 
@@ -918,6 +897,17 @@ private:
             return emit_singleton<WithRanks>(d, nodes[0].l, nodes[0].prefix, nodes[0].start, cb);
         }
         const auto& lvl = byte_levels[d];
+        auto prefetch_pair = [&](size_t idx) {
+            if (idx + 8 < cnt) lvl.index.prefetch_data_at(nodes[idx + 8].l);
+            if (idx + 4 < cnt) {
+                lvl.index.prefetch_payload_at(nodes[idx + 4].l, nodes[idx + 4].l != nodes[idx + 4].r);
+                if constexpr (WithRanks) {
+                    if (nodes[idx + 4].start > 0 && nodes[idx + 4].start != nodes[idx + 4].l) {
+                        lvl.index.prefetch_rank_endpoints(nodes[idx + 4].start, 0);
+                    }
+                }
+            }
+        };
 
         const size_t pf_meta_lead = std::min<size_t>(cnt, 8);
         const size_t pf_pay_lead = std::min<size_t>(cnt, 4);
@@ -935,15 +925,7 @@ private:
             uint8_t syms[256];
             uint32_t rl[256], rr[256], st_r[256];
             for (size_t i = 0; i < cnt; ++i) {
-                if (i + 8 < cnt) lvl.index.prefetch_data_at(nodes[i + 8].l);
-                if (i + 4 < cnt) {
-                    lvl.index.prefetch_payload_at(nodes[i + 4].l, nodes[i + 4].l != nodes[i + 4].r);
-                    if constexpr (WithRanks) {
-                        if (nodes[i + 4].start > 0 && nodes[i + 4].start != nodes[i + 4].l) {
-                            lvl.index.prefetch_rank_endpoints(nodes[i + 4].start, 0);
-                        }
-                    }
-                }
+                prefetch_pair(i);
                 if constexpr (!WithRanks) {
                     if (nodes[i].l == nodes[i].r) {
                         if (!cb((nodes[i].prefix << 8) | lvl.index.access(nodes[i].l))) return false;
@@ -1001,15 +983,7 @@ private:
         uint8_t syms[256];
         uint32_t rl[256], rr[256], st_r[256];
         for (size_t i = 0; i < cnt; ++i) {
-            if (i + 8 < cnt) lvl.index.prefetch_data_at(nodes[i + 8].l);
-            if (i + 4 < cnt) {
-                lvl.index.prefetch_payload_at(nodes[i + 4].l, nodes[i + 4].l != nodes[i + 4].r);
-                if constexpr (WithRanks) {
-                    if (nodes[i + 4].start > 0 && nodes[i + 4].start != nodes[i + 4].l) {
-                        lvl.index.prefetch_rank_endpoints(nodes[i + 4].start, 0);
-                    }
-                }
-            }
+            prefetch_pair(i);
 
             const size_type l = nodes[i].l;
             const size_type r = nodes[i].r;
@@ -1098,18 +1072,22 @@ private:
         int d, size_type l, size_type r, uint32_t min_target, Cache& cache) const {
         if (min_target >= 256 || l > r) return {255, {0, 0}};
 
-        if ((cache.ranks_valid >> d) & 1U) {
-            uint32_t best_b = next_bit_ge(cache.present_stack[d], min_target);
+        auto from_cached_ranks = [&]() -> std::pair<uint8_t, std::pair<size_type, size_type>> {
+            const uint32_t best_b = next_bit_ge(cache.present_stack[d], min_target);
             if (best_b < 256) {
-                uint8_t b = static_cast<uint8_t>(best_b);
-                uint64_t rl = cache.rl_stack[d][b];
-                uint64_t rr = cache.rr_stack[d][b];
+                const uint8_t b = static_cast<uint8_t>(best_b);
+                const uint64_t rl = cache.rl_stack[d][b];
+                const uint64_t rr = cache.rr_stack[d][b];
                 if (d + 1 < k_byte) {
                     byte_levels[d + 1].index.prefetch_data_at(byte_levels[d].C[b] + rl);
                 }
                 return {b, {rl, rr}};
             }
             return {255, {0, 0}};
+        };
+
+        if ((cache.ranks_valid >> d) & 1U) {
+            return from_cached_ranks();
         }
 
         if ((cache.seen_mask >> d) & 1U) {
@@ -1123,19 +1101,11 @@ private:
                 build_present_from_ranks(rl_all, rr_all, cache.present_stack[d]);
                 cache.present_valid |= static_cast<uint8_t>(1U << d);
                 cache.ranks_valid |= static_cast<uint8_t>(1U << d);
-                uint32_t best_b = next_bit_ge(cache.present_stack[d], min_target);
-                if (best_b < 256) {
-                    uint8_t b = static_cast<uint8_t>(best_b);
-                    if (d + 1 < k_byte) {
-                        byte_levels[d + 1].index.prefetch_data_at(byte_levels[d].C[b] + rl_all[b]);
-                    }
-                    return {b, {rl_all[b], rr_all[b]}};
-                }
-                return {255, {0, 0}};
+                return from_cached_ranks();
             }
-            uint32_t best_b = find_symbol_ge_cached(d, l, r, min_target, cache);
+            const uint32_t best_b = find_symbol_ge_cached(d, l, r, min_target, cache);
             if (best_b < 256) {
-                uint8_t b = static_cast<uint8_t>(best_b);
+                const uint8_t b = static_cast<uint8_t>(best_b);
                 const auto* next_idx = (d + 1 < k_byte) ? &byte_levels[d + 1].index : nullptr;
                 auto [rl, rr] = byte_levels[d].index.rank_pair_prefetch_data(
                     b, l, r + 1, next_idx, byte_levels[d].C[b]);
@@ -1343,10 +1313,6 @@ using compressed_byte_wm = byte_wm<B_SIZE, detail::CompressedByteRank>;
 
 } // namespace byte_wm
 
-#if defined(__clang__)
-#pragma clang attribute pop
-#elif defined(__GNUC__)
-#pragma GCC pop_options
-#endif
+#include <byte_wm/simd/target_pop.hpp>
 
 #endif // BYTE_WM_BYTE_WM_HPP

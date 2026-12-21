@@ -18,6 +18,7 @@
 
 #include <byte_wm/serialization.hpp>
 #include <byte_wm/simd/simd_kernels.hpp>
+#include <byte_wm/util/byte_rank_utils.hpp>
 #include <byte_wm/util/huge_page_allocator.hpp>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -26,28 +27,7 @@
 #define BYTE_WM_ALWAYS_INLINE inline
 #endif
 
-#if defined(BYTE_WM_USE_SSE4)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("sse4.1,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("sse4.1,popcnt")
-#endif
-#elif defined(BYTE_WM_USE_AVX512)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt")
-#endif
-#else
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx2,bmi2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx2,bmi2")
-#endif
-#endif
+#include <byte_wm/simd/target_push.hpp>
 
 namespace byte_wm::detail {
 
@@ -70,13 +50,71 @@ class CompressedByteRank {
 
 private:
     static BYTE_WM_ALWAYS_INLINE uint16_t load_u16(const uint8_t* p) {
-        uint16_t v;
-        std::memcpy(&v, p, sizeof(v));
-        return v;
+        return simd::load_u16_le(p);
     }
 
     static BYTE_WM_ALWAYS_INLINE void store_u16(uint8_t* p, uint16_t v) {
         std::memcpy(p, &v, sizeof(v));
+    }
+
+    struct PaletteView {
+        uint8_t num_pal;
+        const uint8_t* planes;
+        const uint8_t* exc_hdr;
+        uint16_t exc_len() const { return load_u16(exc_hdr); }
+        const uint8_t* exc_data() const { return exc_hdr + 2; }
+    };
+
+    static BYTE_WM_ALWAYS_INLINE PaletteView make_palette_view(uint8_t mode, const uint8_t* p) {
+        const uint8_t num_pal = static_cast<uint8_t>((1U << mode) - 1U);
+        const uint8_t* planes = p + num_pal;
+        return {num_pal, planes, planes + static_cast<size_t>(mode) * PLANE_BYTES};
+    }
+
+    struct ExcSlice {
+        const uint8_t* ptr;
+        uint32_t pre;
+        uint32_t len;
+    };
+
+    template <bool SkipPreIfEmpty = false>
+    static BYTE_WM_ALWAYS_INLINE ExcSlice get_exc_slice(
+        uint8_t mode, const PaletteView& pv, size_t s, size_t e, size_t exc_len) {
+        const uint8_t esc_code = pv.num_pal;
+        const uint8_t* exc = pv.exc_data();
+        if (s == 0) {
+            const uint32_t len = plane_count_slice(mode, pv.planes, 0, e, esc_code);
+            return {exc, 0, len};
+        }
+        if (e == B_SIZE) {
+            const uint32_t len = plane_count_slice(mode, pv.planes, s, B_SIZE, esc_code);
+            const uint32_t pre = static_cast<uint32_t>(exc_len - len);
+            return {exc + pre, pre, len};
+        }
+        const uint32_t len = plane_count_slice(mode, pv.planes, s, e, esc_code);
+        if constexpr (SkipPreIfEmpty) {
+            if (len == 0) return {exc, 0, 0};
+        }
+        const uint32_t pre = plane_count_slice(mode, pv.planes, 0, s, esc_code);
+        return {exc + pre, pre, len};
+    }
+
+    struct SoarleRange {
+        uint16_t R;
+        const uint8_t* ends;
+        const uint8_t* vals;
+        uint16_t r_s;
+        uint16_t r_e;
+    };
+
+    static BYTE_WM_ALWAYS_INLINE SoarleRange make_soarle_range(const uint8_t* p, size_t s, size_t e) {
+        const uint16_t R = load_u16(p);
+        const uint8_t* ends = p + 2;
+        const uint8_t* vals = ends + static_cast<size_t>(R) * 2;
+        const uint16_t r_s = (s == 0) ? 0 : soarle_find_run(ends, R, static_cast<uint16_t>(s));
+        const uint16_t r_e = (e == B_SIZE) ? static_cast<uint16_t>(R - 1)
+                                           : soarle_find_run(ends, R, static_cast<uint16_t>(e - 1));
+        return {R, ends, vals, r_s, r_e};
     }
 
     static BYTE_WM_ALWAYS_INLINE uint16_t soarle_find_run(const uint8_t* ends, uint16_t R, uint16_t off) {
@@ -255,28 +293,16 @@ private:
             return count_bytes(p + s, e - s, c);
         }
         if (mode <= MODE_TOP7) {
-            const uint8_t num_pal = static_cast<uint8_t>((1U << mode) - 1U);
-            const uint8_t esc_code = num_pal;
-            const uint8_t* planes = p + num_pal;
-            int k = find_in_palette(p, num_pal, c);
+            const auto pv = make_palette_view(mode, p);
+            const int k = find_in_palette(p, pv.num_pal, c);
             if (k >= 0) {
-                return plane_count_slice(mode, planes, s, e, static_cast<uint8_t>(k));
+                return plane_count_slice(mode, pv.planes, s, e, static_cast<uint8_t>(k));
             }
-            const uint8_t* exc_hdr = planes + static_cast<size_t>(mode) * PLANE_BYTES;
-            const size_t exc_len = load_u16(exc_hdr);
+            const size_t exc_len = pv.exc_len();
             if (exc_len == 0) return 0;
-            const uint8_t* exc = exc_hdr + 2;
-            if (s == 0) {
-                uint32_t k_pre = plane_count_slice(mode, planes, 0, e, esc_code);
-                return count_bytes(exc, k_pre, c);
-            }
-            if (e == B_SIZE) {
-                uint32_t k_suf = plane_count_slice(mode, planes, s, B_SIZE, esc_code);
-                return count_bytes(exc + (exc_len - k_suf), k_suf, c);
-            }
-            uint32_t k_pre = plane_count_slice(mode, planes, 0, s, esc_code);
-            uint32_t k_mid = plane_count_slice(mode, planes, s, e, esc_code);
-            return count_bytes(exc + k_pre, k_mid, c);
+            const auto es = get_exc_slice<true>(mode, pv, s, e, exc_len);
+            if (es.len == 0) return 0;
+            return count_bytes(es.ptr, es.len, c);
         }
         // MODE_SOARLE (SoA-RLE: uint16_t R, uint16_t run_end[R], uint8_t run_val[R])
         const uint16_t R = load_u16(p);
@@ -285,16 +311,14 @@ private:
         if (R <= 32) {
             return simd::soarle_count_le32(ends, vals, R, s, e, c);
         }
-        const uint16_t r_s = (s == 0) ? 0 : soarle_find_run(ends, R, static_cast<uint16_t>(s));
-        const uint16_t r_e = (e == B_SIZE) ? static_cast<uint16_t>(R - 1)
-                                           : soarle_find_run(ends, R, static_cast<uint16_t>(e - 1));
-        if (r_s == r_e) {
-            return (vals[r_s] == c) ? static_cast<uint32_t>(e - s) : 0U;
+        const auto sr = make_soarle_range(p, s, e);
+        if (sr.r_s == sr.r_e) {
+            return (sr.vals[sr.r_s] == c) ? static_cast<uint32_t>(e - s) : 0U;
         }
         uint32_t total = 0;
-        if (vals[r_s] == c) total += load_u16(ends + static_cast<size_t>(r_s) * 2) - static_cast<uint32_t>(s);
-        if (vals[r_e] == c) total += static_cast<uint32_t>(e) - load_u16(ends + static_cast<size_t>(r_e - 1) * 2);
-        return total + simd::soarle_count_mid(ends, vals, static_cast<size_t>(r_s) + 1, r_e, c);
+        if (sr.vals[sr.r_s] == c) total += load_u16(sr.ends + static_cast<size_t>(sr.r_s) * 2) - static_cast<uint32_t>(s);
+        if (sr.vals[sr.r_e] == c) total += static_cast<uint32_t>(e) - load_u16(sr.ends + static_cast<size_t>(sr.r_e - 1) * 2);
+        return total + simd::soarle_count_mid(sr.ends, sr.vals, static_cast<size_t>(sr.r_s) + 1, sr.r_e, c);
     }
 
     inline uint32_t min_ge_in_block_slice(size_t b, size_t s, size_t e, uint8_t min_target) const {
@@ -309,38 +333,28 @@ private:
             return raw_min_ge(p + s, e - s, min_target);
         }
         if (mode <= MODE_TOP7) {
-            const uint8_t num_pal = static_cast<uint8_t>((1U << mode) - 1U);
-            const uint8_t esc_code = num_pal;
-            const uint8_t* planes = p + num_pal;
+            const auto pv = make_palette_view(mode, p);
             uint32_t best = 256;
-            for (uint8_t k = 0; k < num_pal; ++k) {
+            for (uint8_t k = 0; k < pv.num_pal; ++k) {
                 uint8_t sym = p[k];
-                if (sym >= min_target && sym < best) {
-                    if (plane_any_in_slice(mode, planes, s, e, k)) {
-                        best = sym;
-                        if (best == min_target) return min_target;
-                    }
+                if (sym >= min_target && sym < best && plane_any_in_slice(mode, pv.planes, s, e, k)) {
+                    best = sym;
+                    if (best == min_target) return min_target;
                 }
             }
-            const uint8_t* exc_hdr = planes + static_cast<size_t>(mode) * PLANE_BYTES;
-            if (load_u16(exc_hdr) > 0) {
-                uint32_t k_mid = plane_count_slice(mode, planes, s, e, esc_code);
-                if (k_mid > 0) {
-                    uint32_t k_pre = plane_count_slice(mode, planes, 0, s, esc_code);
-                    uint32_t exc_min = raw_min_ge(exc_hdr + 2 + k_pre, k_mid, min_target);
+            const size_t exc_len = pv.exc_len();
+            if (exc_len > 0) {
+                const auto es = get_exc_slice<true>(mode, pv, s, e, exc_len);
+                if (es.len > 0) {
+                    const uint32_t exc_min = raw_min_ge(es.ptr, es.len, min_target);
                     if (exc_min < best) best = exc_min;
                 }
             }
             return best;
         }
         // MODE_SOARLE (SoA-RLE)
-        const uint16_t R = load_u16(p);
-        const uint8_t* ends = p + 2;
-        const uint8_t* vals = ends + static_cast<size_t>(R) * 2;
-        const uint16_t r_s = (s == 0) ? 0 : soarle_find_run(ends, R, static_cast<uint16_t>(s));
-        const uint16_t r_e = (e == B_SIZE) ? static_cast<uint16_t>(R - 1)
-                                           : soarle_find_run(ends, R, static_cast<uint16_t>(e - 1));
-        return raw_min_ge(vals + r_s, static_cast<size_t>(r_e - r_s + 1), min_target);
+        const auto sr = make_soarle_range(p, s, e);
+        return raw_min_ge(sr.vals + sr.r_s, static_cast<size_t>(sr.r_e - sr.r_s + 1), min_target);
     }
 
     static BYTE_WM_ALWAYS_INLINE void pack_seen_mask_or(const uint8_t seen[256], uint64_t present[4]) {
@@ -378,44 +392,33 @@ private:
             return;
         }
         if (mode <= MODE_TOP7) {
-            const uint8_t num_pal = static_cast<uint8_t>((1U << mode) - 1U);
-            const uint8_t esc_code = num_pal;
-            const uint8_t* planes = p + num_pal;
-            for (uint8_t k = 0; k < num_pal; ++k) {
-                if (plane_any_in_slice(mode, planes, s, e, k)) set_bit(p[k]);
+            const auto pv = make_palette_view(mode, p);
+            for (uint8_t k = 0; k < pv.num_pal; ++k) {
+                if (plane_any_in_slice(mode, pv.planes, s, e, k)) set_bit(p[k]);
             }
-            const uint8_t* exc_hdr = planes + static_cast<size_t>(mode) * PLANE_BYTES;
-            if (load_u16(exc_hdr) > 0) {
-                uint32_t k_mid = plane_count_slice(mode, planes, s, e, esc_code);
-                if (k_mid > 0) {
-                    uint32_t k_pre = plane_count_slice(mode, planes, 0, s, esc_code);
-                    const uint8_t* exc = exc_hdr + 2 + k_pre;
-                    for (uint32_t i = 0; i < k_mid; ++i) set_bit(exc[i]);
-                }
+            const size_t exc_len = pv.exc_len();
+            if (exc_len > 0) {
+                const auto es = get_exc_slice<true>(mode, pv, s, e, exc_len);
+                for (uint32_t i = 0; i < es.len; ++i) set_bit(es.ptr[i]);
             }
             return;
         }
         // MODE_SOARLE (SoA-RLE)
-        const uint16_t R = load_u16(p);
-        const uint8_t* ends = p + 2;
-        const uint8_t* vals = ends + static_cast<size_t>(R) * 2;
-        const uint16_t r_s = (s == 0) ? 0 : soarle_find_run(ends, R, static_cast<uint16_t>(s));
-        const uint16_t r_e = (e == B_SIZE) ? static_cast<uint16_t>(R - 1)
-                                           : soarle_find_run(ends, R, static_cast<uint16_t>(e - 1));
-        const size_t cnt = static_cast<size_t>(r_e - r_s + 1);
+        const auto sr = make_soarle_range(p, s, e);
+        const size_t cnt = static_cast<size_t>(sr.r_e - sr.r_s + 1);
         if (cnt < 32) {
-            for (size_t r = r_s; r <= r_e; ++r) set_bit(vals[r]);
+            for (size_t r = sr.r_s; r <= sr.r_e; ++r) set_bit(sr.vals[r]);
             return;
         }
         alignas(32) uint8_t seen[256] = {};
-        size_t r = r_s;
-        for (; r + 4 <= static_cast<size_t>(r_e) + 1; r += 4) {
-            seen[vals[r]] = 1;
-            seen[vals[r + 1]] = 1;
-            seen[vals[r + 2]] = 1;
-            seen[vals[r + 3]] = 1;
+        size_t r = sr.r_s;
+        for (; r + 4 <= static_cast<size_t>(sr.r_e) + 1; r += 4) {
+            seen[sr.vals[r]] = 1;
+            seen[sr.vals[r + 1]] = 1;
+            seen[sr.vals[r + 2]] = 1;
+            seen[sr.vals[r + 3]] = 1;
         }
-        for (; r <= r_e; ++r) seen[vals[r]] = 1;
+        for (; r <= sr.r_e; ++r) seen[sr.vals[r]] = 1;
         pack_seen_mask_or(seen, present);
     }
 
@@ -483,6 +486,74 @@ private:
             prev = cur;
         }
         hist[vals[r_e]] += static_cast<CountT>(e - prev);
+    }
+
+    void encode_soarle_block(const uint8_t* src, uint16_t R, uint16_t rel_off, size_t b) {
+        const size_t sz_soarle = 2 + static_cast<size_t>(R) * 3;
+        blk_rel_meta[b] = static_cast<uint16_t>(rel_off | MODE_SOARLE);
+        const size_t base_off = payload.size();
+        payload.resize(base_off + sz_soarle);
+        uint8_t* dst = payload.data() + base_off;
+        store_u16(dst, R);
+        uint8_t* ends_dst = dst + 2;
+        uint8_t* vals_dst = ends_dst + static_cast<size_t>(R) * 2;
+        size_t run_idx = 0;
+        for (size_t i = 1; i < B_SIZE; ++i) {
+            if (src[i] != src[i - 1]) {
+                store_u16(ends_dst + run_idx * 2, static_cast<uint16_t>(i));
+                vals_dst[run_idx] = src[i - 1];
+                ++run_idx;
+            }
+        }
+        store_u16(ends_dst + run_idx * 2, static_cast<uint16_t>(B_SIZE));
+        vals_dst[run_idx] = src[B_SIZE - 1];
+    }
+
+    void encode_palette_block(const uint8_t* src, uint8_t mode,
+                              const std::array<uint8_t, 256>& sym_order, size_t distinct,
+                              size_t exc_reserve, std::array<uint8_t, 256>& sym_code) {
+        const uint8_t num_pal = static_cast<uint8_t>((1U << mode) - 1U);
+        const uint8_t esc_code = num_pal;
+        sym_code.fill(esc_code);
+        for (uint8_t k = 0; k < num_pal; ++k) {
+            if (k < distinct) {
+                const uint8_t s = sym_order[k];
+                payload.push_back(s);
+                sym_code[s] = k;
+            } else {
+                payload.push_back(sym_order[0]);
+            }
+        }
+        const size_t planes_off = payload.size();
+        payload.resize(planes_off + static_cast<size_t>(mode) * PLANE_BYTES + 2, 0);
+        uint8_t* planes = payload.data() + planes_off;
+
+        std::vector<uint8_t> exc;
+        exc.reserve(exc_reserve);
+        for (size_t w = 0; w < W64; ++w) {
+            uint64_t w0 = 0, w1 = 0, w2 = 0;
+            const size_t base = w * 64;
+            for (size_t bit = 0; bit < 64; ++bit) {
+                const uint8_t v = src[base + bit];
+                const uint8_t code = sym_code[v];
+                if (code & 1) w0 |= (1ULL << bit);
+                if (code & 2) w1 |= (1ULL << bit);
+                if (code & 4) w2 |= (1ULL << bit);
+                if (code == esc_code) exc.push_back(v);
+            }
+            if (mode == MODE_TOP1) {
+                store_u64(planes + w * 8, w0);
+            } else if (mode == MODE_TOP3) {
+                store_u64(planes + w * 16, w0);
+                store_u64(planes + w * 16 + 8, w1);
+            } else {
+                store_u64(planes + w * 24, w0);
+                store_u64(planes + w * 24 + 8, w1);
+                store_u64(planes + w * 24 + 16, w2);
+            }
+        }
+        store_u16(planes + static_cast<size_t>(mode) * PLANE_BYTES, static_cast<uint16_t>(exc.size()));
+        payload.insert(payload.end(), exc.begin(), exc.end());
     }
 
 public:
@@ -602,23 +673,7 @@ public:
                 for (size_t i = 1; i < B_SIZE; ++i) R += (src[i] != src[i - 1]);
                 const size_t sz_soarle = 2 + static_cast<size_t>(R) * 3;
                 if (sz_soarle * 100 < best_sz * hrle_threshold_pct) {
-                    blk_rel_meta[b] = static_cast<uint16_t>(rel_off | MODE_SOARLE);
-                    const size_t base_off = payload.size();
-                    payload.resize(base_off + sz_soarle);
-                    uint8_t* dst = payload.data() + base_off;
-                    store_u16(dst, R);
-                    uint8_t* ends_dst = dst + 2;
-                    uint8_t* vals_dst = ends_dst + static_cast<size_t>(R) * 2;
-                    size_t run_idx = 0;
-                    for (size_t i = 1; i < B_SIZE; ++i) {
-                        if (src[i] != src[i - 1]) {
-                            store_u16(ends_dst + run_idx * 2, static_cast<uint16_t>(i));
-                            vals_dst[run_idx] = src[i - 1];
-                            ++run_idx;
-                        }
-                    }
-                    store_u16(ends_dst + run_idx * 2, static_cast<uint16_t>(B_SIZE));
-                    vals_dst[run_idx] = src[B_SIZE - 1];
+                    encode_soarle_block(src, R, rel_off, b);
                     continue;
                 }
             }
@@ -628,47 +683,8 @@ public:
                 payload.insert(payload.end(), src, src + B_SIZE);
             } else {
                 const uint8_t num_pal = static_cast<uint8_t>((1U << best_mode) - 1U);
-                const uint8_t esc_code = num_pal;
-                sym_code.fill(esc_code);
-                for (uint8_t k = 0; k < num_pal; ++k) {
-                    if (k < distinct) {
-                        uint8_t s = sym_order[k];
-                        payload.push_back(s);
-                        sym_code[s] = k;
-                    } else {
-                        payload.push_back(sym_order[0]);
-                    }
-                }
-                const size_t planes_off = payload.size();
-                payload.resize(planes_off + static_cast<size_t>(best_mode) * PLANE_BYTES + 2, 0);
-                uint8_t* planes = payload.data() + planes_off;
-
-                std::vector<uint8_t> exc;
-                exc.reserve(B_SIZE - top_sum(num_pal));
-                for (size_t w = 0; w < W64; ++w) {
-                    uint64_t w0 = 0, w1 = 0, w2 = 0;
-                    const size_t base = w * 64;
-                    for (size_t bit = 0; bit < 64; ++bit) {
-                        uint8_t v = src[base + bit];
-                        uint8_t code = sym_code[v];
-                        if (code & 1) w0 |= (1ULL << bit);
-                        if (code & 2) w1 |= (1ULL << bit);
-                        if (code & 4) w2 |= (1ULL << bit);
-                        if (code == esc_code) exc.push_back(v);
-                    }
-                    if (best_mode == MODE_TOP1) {
-                        store_u64(planes + w * 8, w0);
-                    } else if (best_mode == MODE_TOP3) {
-                        store_u64(planes + w * 16, w0);
-                        store_u64(planes + w * 16 + 8, w1);
-                    } else {
-                        store_u64(planes + w * 24, w0);
-                        store_u64(planes + w * 24 + 8, w1);
-                        store_u64(planes + w * 24 + 16, w2);
-                    }
-                }
-                store_u16(planes + static_cast<size_t>(best_mode) * PLANE_BYTES, static_cast<uint16_t>(exc.size()));
-                payload.insert(payload.end(), exc.begin(), exc.end());
+                encode_palette_block(src, best_mode, sym_order, distinct,
+                                     B_SIZE - top_sum(num_pal), sym_code);
             }
         }
 
@@ -916,45 +932,10 @@ public:
         const uint32_t total_c = superblocks[num_sb * sigma + c];
         if (__builtin_expect(k >= total_c, 0)) return n;
 
-        // Interpolation + exponential bracket + binary search over superblocks
-        size_t sb = 0;
         const size_t stride = sigma;
-        if (num_sb > 1) {
-            size_t est = static_cast<size_t>((static_cast<uint64_t>(k) * num_sb) / total_c);
-            if (est >= num_sb) est = num_sb - 1;
-            size_t low_sb, high_sb;
-            if (superblocks[est * stride + c] <= k) {
-                low_sb = est;
-                size_t step = 1;
-                while (low_sb + step < num_sb && superblocks[(low_sb + step) * stride + c] <= k) {
-                    low_sb += step;
-                    step <<= 1;
-                }
-                high_sb = std::min(num_sb - 1, low_sb + step - 1);
-                sb = low_sb;
-                ++low_sb;
-            } else {
-                high_sb = est;
-                size_t step = 1;
-                while (high_sb > step && superblocks[(high_sb - step) * stride + c] > k) {
-                    high_sb -= step;
-                    step <<= 1;
-                }
-                low_sb = (high_sb > step) ? (high_sb - step) : 0;
-                --high_sb;
-                sb = low_sb;
-            }
-            while (low_sb <= high_sb) {
-                size_t mid = low_sb + (high_sb - low_sb) / 2;
-                if (superblocks[mid * stride + c] <= k) {
-                    sb = mid;
-                    low_sb = mid + 1;
-                } else {
-                    if (mid == 0) break;
-                    high_sb = mid - 1;
-                }
-            }
-        }
+        const size_t sb = search_prefix_interp<uint64_t>(
+            0, num_sb - 1, k, 0, total_c,
+            [&](size_t i) -> uint64_t { return superblocks[i * stride + c]; });
 
         const size_t start_b = sb * (S_SIZE / B_SIZE);
         const size_t num_b = (n + B_SIZE - 1) / B_SIZE;
@@ -963,45 +944,11 @@ public:
         const uint32_t sb_total = superblocks[(sb + 1) * stride + c] - sb_base;
         const uint32_t k_rel = static_cast<uint32_t>(k - sb_base);
 
-        // Interpolation + exponential bracket + binary search over blocks within superblock
-        size_t b = start_b;
-        const size_t num_blk = end_b - start_b;
-        if (num_blk > 1 && sb_total > 0) {
-            size_t est = start_b + static_cast<size_t>((k_rel * static_cast<uint32_t>(num_blk)) / sb_total);
-            if (est >= end_b) est = end_b - 1;
-            size_t low_b, high_b;
-            if (blocks[est * stride + c] <= k_rel) {
-                low_b = est;
-                size_t step = 1;
-                while (low_b + step < end_b && blocks[(low_b + step) * stride + c] <= k_rel) {
-                    low_b += step;
-                    step <<= 1;
-                }
-                high_b = std::min(end_b - 1, low_b + step - 1);
-                b = low_b;
-                ++low_b;
-            } else {
-                high_b = est;
-                size_t step = 1;
-                while (high_b > start_b + step && blocks[(high_b - step) * stride + c] > k_rel) {
-                    high_b -= step;
-                    step <<= 1;
-                }
-                low_b = (high_b > start_b + step) ? (high_b - step) : start_b;
-                --high_b;
-                b = low_b;
-            }
-            while (low_b <= high_b) {
-                size_t mid = low_b + (high_b - low_b) / 2;
-                if (blocks[mid * stride + c] <= k_rel) {
-                    b = mid;
-                    low_b = mid + 1;
-                } else {
-                    if (mid == start_b) break;
-                    high_b = mid - 1;
-                }
-            }
-        }
+        const size_t b = (sb_total > 0)
+            ? search_prefix_interp<uint32_t>(
+                  start_b, end_b - 1, k_rel, 0, sb_total,
+                  [&](size_t i) -> uint64_t { return blocks[i * stride + c]; })
+            : start_b;
 
         const uint32_t cur_cnt = blocks[b * stride + c];
         const uint32_t next_cnt = (b + 1 < end_b)
@@ -1240,29 +1187,11 @@ public:
             }
             const size_t len = r - l + 1;
             if (len <= 8) {
-                uint8_t tmp[8];
-                for (size_t i = 0; i < len; ++i) {
-                    const uint8_t v = access(l + i);
-                    size_t p = i;
-                    while (p > 0 && tmp[p - 1] > v) {
-                        tmp[p] = tmp[p - 1];
-                        --p;
-                    }
-                    tmp[p] = v;
-                }
-                int k = 0;
-                for (size_t i = 0; i < len; ) {
-                    const uint8_t b = tmp[i];
-                    size_t j = i + 1;
-                    while (j < len && tmp[j] == b) ++j;
-                    const uint32_t rl = static_cast<uint32_t>(rank(b, l));
-                    syms[k] = b;
-                    out_rl[k] = rl;
-                    out_rr[k] = rl + static_cast<uint32_t>(j - i);
-                    ++k;
-                    i = j;
-                }
-                return k;
+                return range_ranks_small<8>(
+                    len,
+                    [&](size_t i) { return access(l + i); },
+                    [&](uint8_t b) { return rank(b, l); },
+                    syms, out_rl, out_rr);
             }
             alignas(32) uint16_t h[256] = {};
             accumulate_block_hist(b_l, l - b_l * B_SIZE, r - b_l * B_SIZE + 1, h);
@@ -1487,32 +1416,21 @@ public:
             return;
         }
         if (mode == MODE_RAW) {
-            const uint8_t* ptr = p + s;
-            const size_t len = e - s;
-            int t = 0;
-            for (; t + 4 <= m; t += 4) simd::count_bytes_multi4(ptr, len, syms + t, out + t);
-            if (t + 2 <= m) {
-                simd::count_bytes_multi2(ptr, len, syms[t], syms[t + 1], out[t], out[t + 1]);
-                t += 2;
-            }
-            if (t < m) out[t] = count_bytes(ptr, len, syms[t]);
+            simd::count_bytes_multi(p + s, e - s, syms, m, out);
             return;
         }
         if (mode <= MODE_TOP7) {
-            const uint8_t num_pal = static_cast<uint8_t>((1U << mode) - 1U);
-            const uint8_t esc_code = num_pal;
-            const uint8_t* planes = p + num_pal;
-            const uint8_t* exc_hdr = planes + static_cast<size_t>(mode) * PLANE_BYTES;
-            const size_t exc_len = load_u16(exc_hdr);
+            const auto pv = make_palette_view(mode, p);
+            const size_t exc_len = pv.exc_len();
 
             uint8_t exc_syms[16];
             int exc_orig[16];
             int n_exc = 0;
 
             for (int t = 0; t < m; ++t) {
-                int k = find_in_palette(p, num_pal, syms[t]);
+                const int k = find_in_palette(p, pv.num_pal, syms[t]);
                 if (k >= 0) {
-                    out[t] = plane_count_slice(mode, planes, s, e, static_cast<uint8_t>(k));
+                    out[t] = plane_count_slice(mode, pv.planes, s, e, static_cast<uint8_t>(k));
                 } else if (exc_len == 0) {
                     out[t] = 0;
                 } else {
@@ -1522,54 +1440,30 @@ public:
                 }
             }
             if (n_exc > 0) {
-                const uint8_t* exc = exc_hdr + 2;
-                const uint8_t* slice_ptr;
-                uint32_t slice_len;
-                if (s == 0) {
-                    slice_ptr = exc;
-                    slice_len = plane_count_slice(mode, planes, 0, e, esc_code);
-                } else if (e == B_SIZE) {
-                    slice_len = plane_count_slice(mode, planes, s, B_SIZE, esc_code);
-                    slice_ptr = exc + (exc_len - slice_len);
-                } else {
-                    uint32_t k_pre = plane_count_slice(mode, planes, 0, s, esc_code);
-                    slice_len = plane_count_slice(mode, planes, s, e, esc_code);
-                    slice_ptr = exc + k_pre;
-                }
+                const auto es = get_exc_slice(mode, pv, s, e, exc_len);
                 uint32_t exc_cnt[16];
-                int t = 0;
-                for (; t + 4 <= n_exc; t += 4) simd::count_bytes_multi4(slice_ptr, slice_len, exc_syms + t, exc_cnt + t);
-                if (t + 2 <= n_exc) {
-                    simd::count_bytes_multi2(slice_ptr, slice_len, exc_syms[t], exc_syms[t + 1], exc_cnt[t], exc_cnt[t + 1]);
-                    t += 2;
-                }
-                if (t < n_exc) exc_cnt[t] = count_bytes(slice_ptr, slice_len, exc_syms[t]);
+                simd::count_bytes_multi(es.ptr, es.len, exc_syms, n_exc, exc_cnt);
                 for (int j = 0; j < n_exc; ++j) out[exc_orig[j]] = exc_cnt[j];
             }
             return;
         }
         // MODE_SOARLE: decode r_s, r_e once and count all m symbols in one pass
-        const uint16_t R = load_u16(p);
-        const uint8_t* ends = p + 2;
-        const uint8_t* vals = ends + static_cast<size_t>(R) * 2;
-        const uint16_t r_s = (s == 0) ? 0 : soarle_find_run(ends, R, static_cast<uint16_t>(s));
-        const uint16_t r_e = (e == B_SIZE) ? static_cast<uint16_t>(R - 1)
-                                           : soarle_find_run(ends, R, static_cast<uint16_t>(e - 1));
-        if (r_s == r_e) {
-            const uint8_t v = vals[r_s];
+        const auto sr = make_soarle_range(p, s, e);
+        if (sr.r_s == sr.r_e) {
+            const uint8_t v = sr.vals[sr.r_s];
             const uint32_t len = static_cast<uint32_t>(e - s);
             for (int t = 0; t < m; ++t) out[t] = (syms[t] == v) ? len : 0U;
             return;
         }
         uint16_t hist[256] = {};
-        uint16_t prev = load_u16(ends + static_cast<size_t>(r_s) * 2);
-        hist[vals[r_s]] += static_cast<uint16_t>(prev - s);
-        for (size_t r = static_cast<size_t>(r_s) + 1; r < r_e; ++r) {
-            uint16_t cur = load_u16(ends + r * 2);
-            hist[vals[r]] += static_cast<uint16_t>(cur - prev);
+        uint16_t prev = load_u16(sr.ends + static_cast<size_t>(sr.r_s) * 2);
+        hist[sr.vals[sr.r_s]] += static_cast<uint16_t>(prev - s);
+        for (size_t r = static_cast<size_t>(sr.r_s) + 1; r < sr.r_e; ++r) {
+            const uint16_t cur = load_u16(sr.ends + r * 2);
+            hist[sr.vals[r]] += static_cast<uint16_t>(cur - prev);
             prev = cur;
         }
-        hist[vals[r_e]] += static_cast<uint16_t>(e - prev);
+        hist[sr.vals[sr.r_e]] += static_cast<uint16_t>(e - prev);
         for (int t = 0; t < m; ++t) out[t] = hist[syms[t]];
     }
 
@@ -1721,11 +1615,8 @@ public:
     }
 
     size_t serialize(std::ostream& out) const {
-        size_t written = 0;
-        out.write(reinterpret_cast<const char*>(&n), sizeof(n));
-        written += sizeof(n);
-        out.write(reinterpret_cast<const char*>(&sigma), sizeof(sigma));
-        written += sizeof(sigma);
+        size_t written = write_pod(n, out);
+        written += write_pod(sigma, out);
         written += write_pod_vec(superblocks, out);
         written += write_pod_vec(blocks, out);
         written += write_pod_vec(sb_payload_off, out);
@@ -1735,8 +1626,8 @@ public:
     }
 
     void load(std::istream& in) {
-        in.read(reinterpret_cast<char*>(&n), sizeof(n));
-        in.read(reinterpret_cast<char*>(&sigma), sizeof(sigma));
+        read_pod(n, in);
+        read_pod(sigma, in);
         read_pod_vec(superblocks, in);
         read_pod_vec(blocks, in);
         read_pod_vec(sb_payload_off, in);
@@ -1757,10 +1648,6 @@ public:
 } // namespace byte_wm::detail
 
 #undef BYTE_WM_ALWAYS_INLINE
-#if defined(__clang__)
-#pragma clang attribute pop
-#elif defined(__GNUC__)
-#pragma GCC pop_options
-#endif
+#include <byte_wm/simd/target_pop.hpp>
 
 #endif // BYTE_WM_COMPRESSED_BYTE_RANK_HPP

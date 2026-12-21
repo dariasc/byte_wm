@@ -16,28 +16,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(BYTE_WM_USE_SSE4)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("sse4.1,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("sse4.1,popcnt")
-#endif
-#elif defined(BYTE_WM_USE_AVX512)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt")
-#endif
-#else
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx2,bmi2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx2,bmi2")
-#endif
-#endif
+#include <byte_wm/simd/target_push.hpp>
 
 namespace byte_wm {
 
@@ -73,14 +52,7 @@ inline bool invoke_intersect_cb(Callback& cb, uint64_t val) {
     }
 }
 
-template <bool WithRanks, class WM, class Callback>
-bool intersect_byte_wms_rec(const WM* const* wms, const WM* const* unique_wms,
-                            const uint8_t* wm_group, size_t num_unique,
-                            int k_byte, int d, size_t k,
-                            const uint64_t* L, const uint64_t* R,
-                            uint64_t prefix, wavelet_intersect_workspace& ws, Callback& cb) {
-    // 1. Order active intervals by current length (insertion sort; k is small)
-    size_t order[64] = {};
+inline void order_intervals_by_len(size_t k, const uint64_t* L, const uint64_t* R, size_t order[64]) {
     for (size_t i = 0; i < k; ++i) order[i] = i;
     for (size_t i = 1; i < k; ++i) {
         const size_t key = order[i];
@@ -92,67 +64,85 @@ bool intersect_byte_wms_rec(const WM* const* wms, const WM* const* unique_wms,
         }
         order[j] = key;
     }
+}
 
+template <bool WithRanks, class WM, class Callback>
+bool intersect_singleton_fast_path(const WM* const* wms, const WM* const* unique_wms,
+                                   const uint8_t* wm_group, size_t num_unique,
+                                   int k_byte, int d, size_t k,
+                                   const uint64_t* L, const uint64_t* R, const size_t* order,
+                                   uint64_t prefix, Callback& cb) {
     const size_t min_idx = order[0];
+    uint64_t val = prefix;
+    size_t pos = L[min_idx];
+    size_t cl[64], cr[64];
+    for (size_t oi = 1; oi < k; ++oi) {
+        cl[oi] = L[order[oi]];
+        cr[oi] = R[order[oi]];
+    }
+    for (int ld = d; ld < k_byte; ++ld) {
+        const auto& min_lvl = wms[min_idx]->byte_levels[ld];
+        const uint8_t b = min_lvl.index.access(pos);
+        val = (val << 8) | b;
+
+        for (size_t oi = 1; oi < k; ++oi) {
+            if (!wms[order[oi]]->byte_levels[ld].index.exists_in_range(cl[oi], cr[oi], b)) return true;
+        }
+
+        if (ld + 1 == k_byte) {
+            if constexpr (!WithRanks) {
+                return invoke_intersect_cb(cb, val);
+            } else {
+                uint64_t start_u[64];
+                for (size_t g = 0; g < num_unique; ++g) {
+                    start_u[g] = unique_wms[g]->start_pos(val);
+                }
+                uint64_t out_rl[64], out_rr[64];
+                {
+                    const uint64_t st = start_u[wm_group[min_idx]];
+                    const uint64_t cur_l = min_lvl.C[b] + min_lvl.index.rank(b, pos);
+                    out_rl[min_idx] = (cur_l >= st) ? (cur_l - st) : 0;
+                    out_rr[min_idx] = out_rl[min_idx];
+                }
+                for (size_t oi = 1; oi < k; ++oi) {
+                    const size_t idx_i = order[oi];
+                    const auto& other_lvl = wms[idx_i]->byte_levels[ld];
+                    auto [rl, rr] = other_lvl.index.rank_pair(b, cl[oi], cr[oi] + 1);
+                    const uint64_t st = start_u[wm_group[idx_i]];
+                    const uint64_t cur_l = other_lvl.C[b] + rl;
+                    const uint64_t cur_r = other_lvl.C[b] + rr;
+                    out_rl[idx_i] = (cur_l >= st) ? (cur_l - st) : 0;
+                    out_rr[idx_i] = (cur_r >= st) ? (cur_r - st - 1) : 0;
+                }
+                return static_cast<bool>(cb(val, out_rl, out_rr));
+            }
+        }
+
+        for (size_t oi = 1; oi < k; ++oi) {
+            const auto& other_lvl = wms[order[oi]]->byte_levels[ld];
+            auto [rl, rr] = other_lvl.index.rank_pair(b, cl[oi], cr[oi] + 1);
+            cl[oi] = other_lvl.C[b] + rl;
+            cr[oi] = other_lvl.C[b] + rr - 1;
+        }
+        pos = min_lvl.C[b] + min_lvl.index.rank(b, pos);
+    }
+    return true;
+}
+
+template <bool WithRanks, class WM, class Callback>
+bool intersect_byte_wms_rec(const WM* const* wms, const WM* const* unique_wms,
+                            const uint8_t* wm_group, size_t num_unique,
+                            int k_byte, int d, size_t k,
+                            const uint64_t* L, const uint64_t* R,
+                            uint64_t prefix, wavelet_intersect_workspace& ws, Callback& cb) {
+    // 1. Order active intervals by current length (insertion sort; k is small)
+    size_t order[64] = {};
+    order_intervals_by_len(k, L, R, order);
 
     // Fast Path: Singleton interval -> interleaved level-by-level verification.
-    // Verifies byte `b` exists in all other intervals BEFORE doing any rank().
-    if (L[min_idx] == R[min_idx]) {
-        uint64_t val = prefix;
-        size_t pos = L[min_idx];
-        size_t cl[64], cr[64];
-        for (size_t oi = 1; oi < k; ++oi) {
-            cl[oi] = L[order[oi]];
-            cr[oi] = R[order[oi]];
-        }
-        for (int ld = d; ld < k_byte; ++ld) {
-            const auto& min_lvl = wms[min_idx]->byte_levels[ld];
-            const uint8_t b = min_lvl.index.access(pos);
-            val = (val << 8) | b;
-
-            for (size_t oi = 1; oi < k; ++oi) {
-                const auto& other_lvl = wms[order[oi]]->byte_levels[ld];
-                if (!other_lvl.index.exists_in_range(cl[oi], cr[oi], b)) return true;
-            }
-
-            if (ld + 1 == k_byte) {
-                if constexpr (!WithRanks) {
-                    return invoke_intersect_cb(cb, val);
-                } else {
-                    uint64_t start_u[64];
-                    for (size_t g = 0; g < num_unique; ++g) {
-                        start_u[g] = unique_wms[g]->start_pos(val);
-                    }
-                    uint64_t out_rl[64], out_rr[64];
-                    {
-                        const uint64_t st = start_u[wm_group[min_idx]];
-                        const uint64_t cur_l = min_lvl.C[b] + min_lvl.index.rank(b, pos);
-                        out_rl[min_idx] = (cur_l >= st) ? (cur_l - st) : 0;
-                        out_rr[min_idx] = out_rl[min_idx];
-                    }
-                    for (size_t oi = 1; oi < k; ++oi) {
-                        const size_t idx_i = order[oi];
-                        const auto& other_lvl = wms[idx_i]->byte_levels[ld];
-                        auto [rl, rr] = other_lvl.index.rank_pair(b, cl[oi], cr[oi] + 1);
-                        const uint64_t st = start_u[wm_group[idx_i]];
-                        const uint64_t cur_l = other_lvl.C[b] + rl;
-                        const uint64_t cur_r = other_lvl.C[b] + rr;
-                        out_rl[idx_i] = (cur_l >= st) ? (cur_l - st) : 0;
-                        out_rr[idx_i] = (cur_r >= st) ? (cur_r - st - 1) : 0;
-                    }
-                    return static_cast<bool>(cb(val, out_rl, out_rr));
-                }
-            }
-
-            for (size_t oi = 1; oi < k; ++oi) {
-                const auto& other_lvl = wms[order[oi]]->byte_levels[ld];
-                auto [rl, rr] = other_lvl.index.rank_pair(b, cl[oi], cr[oi] + 1);
-                cl[oi] = other_lvl.C[b] + rl;
-                cr[oi] = other_lvl.C[b] + rr - 1;
-            }
-            pos = min_lvl.C[b] + min_lvl.index.rank(b, pos);
-        }
-        return true;
+    if (L[order[0]] == R[order[0]]) {
+        return intersect_singleton_fast_path<WithRanks>(
+            wms, unique_wms, wm_group, num_unique, k_byte, d, k, L, R, order, prefix, cb);
     }
 
     // Prefetch first two intervals' data
@@ -193,15 +183,7 @@ bool intersect_byte_wms_rec(const WM* const* wms, const WM* const* unique_wms,
 
     // Extract surviving bytes in ascending order
     uint8_t syms[256];
-    int m = 0;
-    for (int w = 0; w < 4; ++w) {
-        uint64_t mask = common[w];
-        while (mask) {
-            const int bit = __builtin_ctzll(mask);
-            syms[m++] = static_cast<uint8_t>(w * 64 + bit);
-            mask &= mask - 1;
-        }
-    }
+    const int m = simd::extract_mask_bytes(common, syms);
 
     // Phase B: Descend all k intervals in parallel for all m surviving bytes
     uint64_t* cl = ws.child_l[d].data();
@@ -400,10 +382,6 @@ bool for_each_wavelet_intersect_with_ranks(const WM* const* wms, const uint64_t*
 
 } // namespace byte_wm
 
-#if defined(__clang__)
-#pragma clang attribute pop
-#elif defined(__GNUC__)
-#pragma GCC pop_options
-#endif
+#include <byte_wm/simd/target_pop.hpp>
 
 #endif // BYTE_WM_WAVELET_INTERSECT_HPP

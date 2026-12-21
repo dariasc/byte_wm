@@ -16,7 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include <byte_wm/serialization.hpp>
 #include <byte_wm/simd/simd_kernels.hpp>
+#include <byte_wm/util/byte_rank_utils.hpp>
 #include <byte_wm/util/huge_page_allocator.hpp>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -25,28 +27,7 @@
 #define BYTE_WM_ALWAYS_INLINE inline
 #endif
 
-#if defined(BYTE_WM_USE_SSE4)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("sse4.1,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("sse4.1,popcnt")
-#endif
-#elif defined(BYTE_WM_USE_AVX512)
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx512f,avx512bw,avx512vl,avx512dq,bmi2,popcnt")
-#endif
-#else
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((target("avx2,bmi2"))), apply_to = function)
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC target("avx2,bmi2")
-#endif
-#endif
+#include <byte_wm/simd/target_push.hpp>
 
 namespace byte_wm::detail {
 
@@ -178,44 +159,9 @@ public:
         const uint32_t total_c = superblocks[num_sb].count[c];
         if (__builtin_expect(k >= total_c, 0)) return n;
 
-        // Interpolation + exponential bracket + binary search over superblocks
-        size_t sb = 0;
-        if (num_sb > 1) {
-            size_t est = static_cast<size_t>((static_cast<uint64_t>(k) * num_sb) / total_c);
-            if (est >= num_sb) est = num_sb - 1;
-            size_t low_sb, high_sb;
-            if (superblocks[est].count[c] <= k) {
-                low_sb = est;
-                size_t step = 1;
-                while (low_sb + step < num_sb && superblocks[low_sb + step].count[c] <= k) {
-                    low_sb += step;
-                    step <<= 1;
-                }
-                high_sb = std::min(num_sb - 1, low_sb + step - 1);
-                sb = low_sb;
-                ++low_sb;
-            } else {
-                high_sb = est;
-                size_t step = 1;
-                while (high_sb > step && superblocks[high_sb - step].count[c] > k) {
-                    high_sb -= step;
-                    step <<= 1;
-                }
-                low_sb = (high_sb > step) ? (high_sb - step) : 0;
-                --high_sb;
-                sb = low_sb;
-            }
-            while (low_sb <= high_sb) {
-                size_t mid = low_sb + (high_sb - low_sb) / 2;
-                if (superblocks[mid].count[c] <= k) {
-                    sb = mid;
-                    low_sb = mid + 1;
-                } else {
-                    if (mid == 0) break;
-                    high_sb = mid - 1;
-                }
-            }
-        }
+        const size_t sb = search_prefix_interp<uint64_t>(
+            0, num_sb - 1, k, 0, total_c,
+            [&](size_t i) -> uint64_t { return superblocks[i].count[c]; });
 
         const size_t start_b = sb * (S_SIZE / B_SIZE);
         const size_t num_b = (n + B_SIZE - 1) / B_SIZE;
@@ -224,45 +170,11 @@ public:
         const uint32_t sb_total = superblocks[sb + 1].count[c] - sb_base;
         const uint32_t k_rel = static_cast<uint32_t>(k - sb_base);
 
-        // Interpolation + exponential bracket + binary search over blocks within superblock
-        size_t b = start_b;
-        const size_t num_blk = end_b - start_b;
-        if (num_blk > 1 && sb_total > 0) {
-            size_t est = start_b + static_cast<size_t>((k_rel * static_cast<uint32_t>(num_blk)) / sb_total);
-            if (est >= end_b) est = end_b - 1;
-            size_t low_b, high_b;
-            if (blocks[est].count[c] <= k_rel) {
-                low_b = est;
-                size_t step = 1;
-                while (low_b + step < end_b && blocks[low_b + step].count[c] <= k_rel) {
-                    low_b += step;
-                    step <<= 1;
-                }
-                high_b = std::min(end_b - 1, low_b + step - 1);
-                b = low_b;
-                ++low_b;
-            } else {
-                high_b = est;
-                size_t step = 1;
-                while (high_b > start_b + step && blocks[high_b - step].count[c] > k_rel) {
-                    high_b -= step;
-                    step <<= 1;
-                }
-                low_b = (high_b > start_b + step) ? (high_b - step) : start_b;
-                --high_b;
-                b = low_b;
-            }
-            while (low_b <= high_b) {
-                size_t mid = low_b + (high_b - low_b) / 2;
-                if (blocks[mid].count[c] <= k_rel) {
-                    b = mid;
-                    low_b = mid + 1;
-                } else {
-                    if (mid == start_b) break;
-                    high_b = mid - 1;
-                }
-            }
-        }
+        const size_t b = (sb_total > 0)
+            ? search_prefix_interp<uint32_t>(
+                  start_b, end_b - 1, k_rel, 0, sb_total,
+                  [&](size_t i) -> uint64_t { return blocks[i].count[c]; })
+            : start_b;
 
         const uint32_t cur_cnt = blocks[b].count[c];
         const uint32_t next_cnt = (b + 1 < end_b)
@@ -484,29 +396,11 @@ public:
             const uint8_t* ptr = data.data();
             const size_t len = r - l + 1;
             if (len <= 16) {
-                uint8_t tmp[16];
-                for (size_t i = 0; i < len; ++i) {
-                    const uint8_t v = ptr[l + i];
-                    size_t p = i;
-                    while (p > 0 && tmp[p - 1] > v) {
-                        tmp[p] = tmp[p - 1];
-                        --p;
-                    }
-                    tmp[p] = v;
-                }
-                int k = 0;
-                for (size_t i = 0; i < len; ) {
-                    const uint8_t b = tmp[i];
-                    size_t j = i + 1;
-                    while (j < len && tmp[j] == b) ++j;
-                    const uint32_t rl = static_cast<uint32_t>(rank(b, l));
-                    syms[k] = b;
-                    out_rl[k] = rl;
-                    out_rr[k] = rl + static_cast<uint32_t>(j - i);
-                    ++k;
-                    i = j;
-                }
-                return k;
+                return range_ranks_small<16>(
+                    len,
+                    [&](size_t i) { return ptr[l + i]; },
+                    [&](uint8_t b) { return rank(b, l); },
+                    syms, out_rl, out_rr);
             }
             uint16_t h[256] = {};
             for (size_t i = l; i <= r; ++i) h[ptr[i]]++;
@@ -592,6 +486,19 @@ public:
         collect_present_bytes(l, r, present);
     }
 
+    static BYTE_WM_ALWAYS_INLINE uint32_t exists_multi_tails(
+        const uint8_t* ptr, size_t l, size_t r, size_t b_start, size_t b_end,
+        const uint8_t* miss, int nm) {
+        uint32_t mf = 0;
+        if (l < b_start * B_SIZE) {
+            mf = simd::exists_multi_slice(ptr + l, b_start * B_SIZE - l, miss, nm, mf);
+        }
+        if (mf != ((1U << nm) - 1U) && b_end * B_SIZE <= r) {
+            mf = simd::exists_multi_slice(ptr + b_end * B_SIZE, r - b_end * B_SIZE + 1, miss, nm, mf);
+        }
+        return mf;
+    }
+
     inline bool intersect_present_bytes(size_t l, size_t r, uint64_t common[4]) const {
         if (__builtin_expect(l > r || n == 0, 0)) {
             common[0] = common[1] = common[2] = common[3] = 0;
@@ -621,15 +528,7 @@ public:
         // Case 2: Sparse candidates (<= 4) -> test only those candidates
         if (pop <= 4) {
             uint8_t cands[4];
-            int nc = 0;
-            for (int w = 0; w < 4; ++w) {
-                uint64_t m = common[w];
-                while (m) {
-                    int bit = __builtin_ctzll(m);
-                    cands[nc++] = static_cast<uint8_t>(w * 64 + bit);
-                    m &= m - 1;
-                }
-            }
+            const int nc = simd::extract_mask_bytes(common, cands);
             const size_t b_start = (l + B_SIZE - 1) / B_SIZE;
             const size_t b_end = (r + 1) / B_SIZE;
             uint32_t found = 0;
@@ -652,17 +551,9 @@ public:
                         ++nm;
                     }
                 }
-                uint32_t mf = 0;
-                if (b_end > b_start) {
-                    if (l < b_start * B_SIZE) {
-                        mf = simd::exists_multi_slice(ptr + l, b_start * B_SIZE - l, miss, nm, mf);
-                    }
-                    if (mf != ((1U << nm) - 1U) && b_end * B_SIZE <= r) {
-                        mf = simd::exists_multi_slice(ptr + b_end * B_SIZE, r - b_end * B_SIZE + 1, miss, nm, mf);
-                    }
-                } else {
-                    mf = simd::exists_multi_slice(ptr + l, len, miss, nm, 0);
-                }
+                const uint32_t mf = (b_end > b_start)
+                    ? exists_multi_tails(ptr, l, r, b_start, b_end, miss, nm)
+                    : simd::exists_multi_slice(ptr + l, len, miss, nm, 0);
                 for (int j = 0; j < nm; ++j) {
                     if (mf & (1U << j)) found |= (1U << miss_orig[j]);
                 }
@@ -722,22 +613,8 @@ public:
                            __builtin_popcountll(miss_arr[2]) + __builtin_popcountll(miss_arr[3]);
         if (n_miss <= 4) {
             uint8_t miss_syms[4];
-            int nm = 0;
-            for (int w = 0; w < 4; ++w) {
-                uint64_t m = miss_arr[w];
-                while (m) {
-                    int bit = __builtin_ctzll(m);
-                    miss_syms[nm++] = static_cast<uint8_t>(w * 64 + bit);
-                    m &= m - 1;
-                }
-            }
-            uint32_t mf = 0;
-            if (l < b_start * B_SIZE) {
-                mf = simd::exists_multi_slice(ptr + l, b_start * B_SIZE - l, miss_syms, nm, mf);
-            }
-            if (mf != ((1U << nm) - 1U) && b_end * B_SIZE <= r) {
-                mf = simd::exists_multi_slice(ptr + b_end * B_SIZE, r - b_end * B_SIZE + 1, miss_syms, nm, mf);
-            }
+            const int nm = simd::extract_mask_bytes(miss_arr, miss_syms);
+            const uint32_t mf = exists_multi_tails(ptr, l, r, b_start, b_end, miss_syms, nm);
             for (int j = 0; j < nm; ++j) {
                 if (!(mf & (1U << j))) {
                     common[miss_syms[j] >> 6] &= ~(1ULL << (miss_syms[j] & 63));
@@ -785,30 +662,12 @@ public:
             b_cnt = blocks[b_idx].count;
         }
 
-        int t = 0;
-        for (; t + 4 <= m; t += 4) {
-            uint32_t cnt[4];
-            simd::count_bytes_multi4(ptr, scan_len, syms + t, cnt);
-            for (int j = 0; j < 4; ++j) {
-                uint8_t c = syms[t + j];
-                uint32_t base = sb_cnt[c] + b_cnt[c];
-                out[t + j] = backward ? (base - cnt[j]) : (base + cnt[j]);
-            }
-        }
-        if (t + 2 <= m) {
-            uint32_t c0, c1;
-            simd::count_bytes_multi2(ptr, scan_len, syms[t], syms[t + 1], c0, c1);
-            uint32_t base0 = sb_cnt[syms[t]] + b_cnt[syms[t]];
-            uint32_t base1 = sb_cnt[syms[t + 1]] + b_cnt[syms[t + 1]];
-            out[t] = backward ? (base0 - c0) : (base0 + c0);
-            out[t + 1] = backward ? (base1 - c1) : (base1 + c1);
-            t += 2;
-        }
-        if (t < m) {
-            uint8_t c = syms[t];
-            uint32_t base = sb_cnt[c] + b_cnt[c];
-            uint32_t cnt = (scan_len > 0) ? count_bytes(ptr, scan_len, c) : 0;
-            out[t] = backward ? (base - cnt) : (base + cnt);
+        uint32_t cnt[16];
+        simd::count_bytes_multi(ptr, scan_len, syms, m, cnt);
+        for (int t = 0; t < m; ++t) {
+            const uint8_t c = syms[t];
+            const uint32_t base = sb_cnt[c] + b_cnt[c];
+            out[t] = backward ? (base - cnt[t]) : (base + cnt[t]);
         }
     }
 
@@ -825,23 +684,9 @@ public:
         const size_t dist_r = std::min(offset_r, B_SIZE - offset_r);
 
         if (span <= 1024 && (l / B_SIZE == (r_plus_1 - 1) / B_SIZE || span <= dist_r)) {
-            const uint8_t* ptr = data.data() + l;
-            int t = 0;
-            for (; t + 4 <= m; t += 4) {
-                uint32_t cnt[4];
-                simd::count_bytes_multi4(ptr, span, syms + t, cnt);
-                for (int j = 0; j < 4; ++j) out_r[t + j] = out_l[t + j] + cnt[j];
-            }
-            if (t + 2 <= m) {
-                uint32_t c0, c1;
-                simd::count_bytes_multi2(ptr, span, syms[t], syms[t + 1], c0, c1);
-                out_r[t] = out_l[t] + c0;
-                out_r[t + 1] = out_l[t + 1] + c1;
-                t += 2;
-            }
-            if (t < m) {
-                out_r[t] = out_l[t] + count_bytes(ptr, span, syms[t]);
-            }
+            uint32_t cnt[16];
+            simd::count_bytes_multi(data.data() + l, span, syms, m, cnt);
+            for (int t = 0; t < m; ++t) out_r[t] = out_l[t] + cnt[t];
             return;
         }
         rank_multi_at(r_plus_1, syms, m, out_r);
@@ -899,169 +744,59 @@ public:
         return (pos + off < limit) ? (pos + off) : n;
     }
 
+    template <bool UseInterp>
+    inline size_t select_from_impl(uint8_t c, size_t k, size_t min_pos) const {
+        if (n == 0 || min_pos >= n) return n;
+        const size_t num_sb = (n + S_SIZE - 1) / S_SIZE;
+        if (k >= superblocks[num_sb].count[c]) return n;
+        const size_t start_sb = min_pos / S_SIZE;
+        const size_t max_sb = num_sb - 1;
+
+        auto sb_cnt = [&](size_t i) -> uint64_t { return superblocks[i].count[c]; };
+        const size_t sb = UseInterp
+            ? search_prefix_interp<uint64_t>(start_sb, max_sb, k, superblocks[start_sb].count[c],
+                                             superblocks[num_sb].count[c], sb_cnt)
+            : search_prefix_exp_bin(start_sb, max_sb, k, sb_cnt);
+
+        const size_t sb_first_b = sb * (S_SIZE / B_SIZE);
+        const size_t num_b = (n + B_SIZE - 1) / B_SIZE;
+        const size_t end_b = std::min((sb + 1) * (S_SIZE / B_SIZE), num_b) - 1;
+        const size_t start_b = std::min(std::max(sb_first_b, min_pos / B_SIZE), end_b);
+
+        const uint32_t sb_base = superblocks[sb].count[c];
+        auto blk_cnt = [&](size_t i) -> uint64_t { return sb_base + blocks[i].count[c]; };
+        const size_t b = UseInterp
+            ? search_prefix_interp<uint64_t>(start_b, end_b, k, sb_base + blocks[start_b].count[c],
+                                             superblocks[sb + 1].count[c], blk_cnt)
+            : search_prefix_exp_bin(start_b, end_b, k, blk_cnt);
+
+        const uint32_t cur = sb_base + blocks[b].count[c];
+        return select_in_block(b, c, static_cast<uint32_t>(k - cur));
+    }
+
     // Select with lower-bound hint min_pos (uses exponential search from min_pos)
     inline size_t select_from(uint8_t c, size_t k, size_t min_pos) const {
-        if (n == 0 || min_pos >= n) return n;
-        size_t num_sb = (n + S_SIZE - 1) / S_SIZE;
-        if (k >= superblocks[num_sb].count[c]) return n;
-        size_t start_sb = min_pos / S_SIZE;
-        size_t max_sb = num_sb - 1;
-
-        size_t low_sb = start_sb;
-        size_t step = 1;
-        size_t high_sb = std::min(start_sb + step, max_sb);
-        while (high_sb < max_sb && superblocks[high_sb].count[c] <= k) {
-            low_sb = high_sb;
-            step <<= 1;
-            high_sb = std::min(start_sb + step, max_sb);
-        }
-        size_t sb = low_sb;
-        while (low_sb <= high_sb) {
-            size_t mid = low_sb + (high_sb - low_sb) / 2;
-            if (superblocks[mid].count[c] <= k) {
-                sb = mid;
-                low_sb = mid + 1;
-            } else {
-                if (mid == 0) break;
-                high_sb = mid - 1;
-            }
-        }
-
-        size_t sb_first_b = sb * (S_SIZE / B_SIZE);
-        size_t num_b = (n + B_SIZE - 1) / B_SIZE;
-        size_t end_b = std::min((sb + 1) * (S_SIZE / B_SIZE), num_b) - 1;
-        size_t start_b = std::max(sb_first_b, min_pos / B_SIZE);
-        if (start_b > end_b) start_b = end_b;
-
-        size_t low_b = start_b;
-        step = 1;
-        size_t high_b = std::min(start_b + step, end_b);
-        while (high_b < end_b && (superblocks[sb].count[c] + blocks[high_b].count[c]) <= k) {
-            low_b = high_b;
-            step <<= 1;
-            high_b = std::min(start_b + step, end_b);
-        }
-        size_t b = low_b;
-        while (low_b <= high_b) {
-            size_t mid = low_b + (high_b - low_b) / 2;
-            uint32_t count_mid = superblocks[sb].count[c] + blocks[mid].count[c];
-            if (count_mid <= k) {
-                b = mid;
-                low_b = mid + 1;
-            } else {
-                if (mid == 0) break;
-                high_b = mid - 1;
-            }
-        }
-
-        uint32_t cur = superblocks[sb].count[c] + blocks[b].count[c];
-        return select_in_block(b, c, static_cast<uint32_t>(k - cur));
+        return select_from_impl<false>(c, k, min_pos);
     }
 
     // Select with lower-bound hint min_pos + interpolation-seeded bidirectional exponential search
     inline size_t select_interp(uint8_t c, size_t k, size_t min_pos) const {
-        if (n == 0 || min_pos >= n) return n;
-        size_t num_sb = (n + S_SIZE - 1) / S_SIZE;
-        if (k >= superblocks[num_sb].count[c]) return n;
-        size_t start_sb = min_pos / S_SIZE;
-        size_t max_sb = num_sb - 1;
+        return select_from_impl<true>(c, k, min_pos);
+    }
 
-        uint32_t c_low = superblocks[start_sb].count[c];
-        uint32_t c_high = superblocks[num_sb].count[c];
-        size_t est_sb = start_sb;
-        if (c_high > c_low && k > c_low) {
-            uint64_t num = static_cast<uint64_t>(k - c_low) * static_cast<uint64_t>(num_sb - start_sb);
-            est_sb = start_sb + static_cast<size_t>(num / static_cast<uint64_t>(c_high - c_low));
-            if (est_sb > max_sb) est_sb = max_sb;
-        }
+    size_t serialize(std::ostream& out) const {
+        size_t written = write_pod(n, out);
+        written += write_pod_vec(data, out);
+        written += write_pod_vec(superblocks, out);
+        written += write_pod_vec(blocks, out);
+        return written;
+    }
 
-        size_t low_sb = start_sb;
-        size_t high_sb = max_sb;
-        if (superblocks[est_sb].count[c] <= k) {
-            low_sb = est_sb;
-            size_t step = 1;
-            high_sb = std::min(est_sb + step, max_sb);
-            while (high_sb < max_sb && superblocks[high_sb].count[c] <= k) {
-                low_sb = high_sb;
-                step <<= 1;
-                high_sb = std::min(est_sb + step, max_sb);
-            }
-        } else {
-            high_sb = est_sb;
-            size_t step = 1;
-            low_sb = (est_sb > start_sb + step) ? (est_sb - step) : start_sb;
-            while (low_sb > start_sb && superblocks[low_sb].count[c] > k) {
-                high_sb = low_sb;
-                step <<= 1;
-                low_sb = (est_sb > start_sb + step) ? (est_sb - step) : start_sb;
-            }
-        }
-
-        size_t sb = low_sb;
-        while (low_sb <= high_sb) {
-            size_t mid = low_sb + (high_sb - low_sb) / 2;
-            if (superblocks[mid].count[c] <= k) {
-                sb = mid;
-                low_sb = mid + 1;
-            } else {
-                if (mid == 0) break;
-                high_sb = mid - 1;
-            }
-        }
-
-        size_t sb_first_b = sb * (S_SIZE / B_SIZE);
-        size_t num_b = (n + B_SIZE - 1) / B_SIZE;
-        size_t end_b = std::min((sb + 1) * (S_SIZE / B_SIZE), num_b) - 1;
-        size_t start_b = std::max(sb_first_b, min_pos / B_SIZE);
-        if (start_b > end_b) start_b = end_b;
-
-        uint32_t sb_base = superblocks[sb].count[c];
-        uint32_t b_low_cnt = sb_base + blocks[start_b].count[c];
-        uint32_t b_high_cnt = superblocks[sb + 1].count[c];
-        size_t est_b = start_b;
-        if (b_high_cnt > b_low_cnt && k > b_low_cnt && end_b > start_b) {
-            uint64_t num = static_cast<uint64_t>(k - b_low_cnt) * static_cast<uint64_t>(end_b - start_b + 1);
-            est_b = start_b + static_cast<size_t>(num / static_cast<uint64_t>(b_high_cnt - b_low_cnt));
-            if (est_b > end_b) est_b = end_b;
-        }
-
-        size_t low_b = start_b;
-        size_t high_b = end_b;
-        if ((sb_base + blocks[est_b].count[c]) <= k) {
-            low_b = est_b;
-            size_t step = 1;
-            high_b = std::min(est_b + step, end_b);
-            while (high_b < end_b && (sb_base + blocks[high_b].count[c]) <= k) {
-                low_b = high_b;
-                step <<= 1;
-                high_b = std::min(est_b + step, end_b);
-            }
-        } else {
-            high_b = est_b;
-            size_t step = 1;
-            low_b = (est_b > start_b + step) ? (est_b - step) : start_b;
-            while (low_b > start_b && (sb_base + blocks[low_b].count[c]) > k) {
-                high_b = low_b;
-                step <<= 1;
-                low_b = (est_b > start_b + step) ? (est_b - step) : start_b;
-            }
-        }
-
-        size_t b = low_b;
-        while (low_b <= high_b) {
-            size_t mid = low_b + (high_b - low_b) / 2;
-            uint32_t count_mid = sb_base + blocks[mid].count[c];
-            if (count_mid <= k) {
-                b = mid;
-                low_b = mid + 1;
-            } else {
-                if (mid == 0) break;
-                high_b = mid - 1;
-            }
-        }
-
-        uint32_t cur = sb_base + blocks[b].count[c];
-        return select_in_block(b, c, static_cast<uint32_t>(k - cur));
+    void load(std::istream& in) {
+        read_pod(n, in);
+        read_pod_vec(data, in);
+        read_pod_vec(superblocks, in);
+        read_pod_vec(blocks, in);
     }
 
     size_t space_bytes() const {
@@ -1072,10 +807,6 @@ public:
 } // namespace byte_wm::detail
 
 #undef BYTE_WM_ALWAYS_INLINE
-#if defined(__clang__)
-#pragma clang attribute pop
-#elif defined(__GNUC__)
-#pragma GCC pop_options
-#endif
+#include <byte_wm/simd/target_pop.hpp>
 
 #endif // BYTE_WM_PLAIN_BYTE_RANK_HPP
