@@ -29,17 +29,6 @@ static BYTE_WM_SIMD_INLINE uint32_t select_in_word32(uint32_t w, uint32_t r) {
     return static_cast<uint32_t>(__builtin_ctz(w));
 }
 
-static BYTE_WM_SIMD_INLINE size_t select_in_word64(uint64_t w, uint32_t r) {
-    for (uint32_t k = 0; k < r; ++k) w &= w - 1;
-    return static_cast<size_t>(__builtin_ctzll(w));
-}
-
-static BYTE_WM_SIMD_INLINE uint16_t load_u16_le(const uint8_t* p) {
-    uint16_t v;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
 static BYTE_WM_SIMD_INLINE uint32_t hsum_epi8(__m128i acc) {
     __m128i sums = _mm_sad_epu8(acc, _mm_setzero_si128());
     return static_cast<uint32_t>(_mm_cvtsi128_si64(sums) + _mm_extract_epi64(sums, 1));

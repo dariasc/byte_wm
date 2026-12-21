@@ -20,16 +20,6 @@
 
 namespace byte_wm::detail::simd {
 
-static BYTE_WM_SIMD_INLINE uint16_t load_u16_le(const uint8_t* p) {
-    uint16_t v;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static BYTE_WM_SIMD_INLINE size_t select_in_word64(uint64_t w, uint32_t r) {
-    return static_cast<size_t>(__builtin_ctzll(_pdep_u64(1ULL << r, w)));
-}
-
 static BYTE_WM_SIMD_INLINE __mmask64 tail_mask64(size_t rem) {
     return (rem >= 64) ? ~__mmask64(0) : ((__mmask64(1) << rem) - __mmask64(1));
 }

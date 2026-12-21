@@ -1599,56 +1599,22 @@ public:
         return res;
     }
 
-    // Serialization utilities
-    template <class T>
-    static size_type write_pod(const T& val, std::ostream& out) {
-        out.write(reinterpret_cast<const char*>(&val), sizeof(T));
-        return sizeof(T);
-    }
-
-    template <class T>
-    static void read_pod(T& val, std::istream& in) {
-        in.read(reinterpret_cast<char*>(&val), sizeof(T));
-    }
-
-    template <class T, class Alloc>
-    static size_type write_vec(const std::vector<T, Alloc>& vec, std::ostream& out) {
-        size_type written_bytes = 0;
-        size_t sz = vec.size();
-        written_bytes += write_pod(sz, out);
-        if (sz > 0) {
-            out.write(reinterpret_cast<const char*>(vec.data()), sz * sizeof(T));
-            written_bytes += sz * sizeof(T);
-        }
-        return written_bytes;
-    }
-
-    template <class T, class Alloc>
-    static void read_vec(std::vector<T, Alloc>& vec, std::istream& in) {
-        size_t sz = 0;
-        read_pod(sz, in);
-        vec.resize(sz);
-        if (sz > 0) {
-            in.read(reinterpret_cast<char*>(vec.data()), sz * sizeof(T));
-        }
-    }
-
     size_type serialize(std::ostream& out) const {
         size_type written_bytes = 0;
-        written_bytes += write_pod(n, out);
-        written_bytes += write_pod(w, out);
-        written_bytes += write_pod(k_byte, out);
-        written_bytes += write_pod(max_val, out);
+        written_bytes += detail::write_pod(n, out);
+        written_bytes += detail::write_pod(w, out);
+        written_bytes += detail::write_pod(k_byte, out);
+        written_bytes += detail::write_pod(max_val, out);
 
         for (int l = 0; l < k_byte; ++l) {
             if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::PlainByteRank<B_SIZE, 65536>>) {
-                written_bytes += write_pod(byte_levels[l].index.n, out);
-                written_bytes += write_vec(byte_levels[l].index.data, out);
-                written_bytes += write_vec(byte_levels[l].C, out);
-                written_bytes += write_vec(byte_levels[l].index.superblocks, out);
-                written_bytes += write_vec(byte_levels[l].index.blocks, out);
+                written_bytes += detail::write_pod(byte_levels[l].index.n, out);
+                written_bytes += detail::write_pod_vec(byte_levels[l].index.data, out);
+                written_bytes += detail::write_pod_vec(byte_levels[l].C, out);
+                written_bytes += detail::write_pod_vec(byte_levels[l].index.superblocks, out);
+                written_bytes += detail::write_pod_vec(byte_levels[l].index.blocks, out);
             } else {
-                written_bytes += write_vec(byte_levels[l].C, out);
+                written_bytes += detail::write_pod_vec(byte_levels[l].C, out);
                 written_bytes += byte_levels[l].index.serialize(out);
             }
         }
@@ -1657,22 +1623,22 @@ public:
     }
 
     void load(std::istream& in) {
-        read_pod(n, in);
-        read_pod(w, in);
-        read_pod(k_byte, in);
-        read_pod(max_val, in);
+        detail::read_pod(n, in);
+        detail::read_pod(w, in);
+        detail::read_pod(k_byte, in);
+        detail::read_pod(max_val, in);
         total_levels = max_level = k_byte;
 
         byte_levels.resize(k_byte);
         for (int l = 0; l < k_byte; ++l) {
             if constexpr (std::is_same_v<ByteRank<B_SIZE, 65536>, detail::PlainByteRank<B_SIZE, 65536>>) {
-                read_pod(byte_levels[l].index.n, in);
-                read_vec(byte_levels[l].index.data, in);
-                read_vec(byte_levels[l].C, in);
-                read_vec(byte_levels[l].index.superblocks, in);
-                read_vec(byte_levels[l].index.blocks, in);
+                detail::read_pod(byte_levels[l].index.n, in);
+                detail::read_pod_vec(byte_levels[l].index.data, in);
+                detail::read_pod_vec(byte_levels[l].C, in);
+                detail::read_pod_vec(byte_levels[l].index.superblocks, in);
+                detail::read_pod_vec(byte_levels[l].index.blocks, in);
             } else {
-                read_vec(byte_levels[l].C, in);
+                detail::read_pod_vec(byte_levels[l].C, in);
                 byte_levels[l].index.load(in);
             }
         }

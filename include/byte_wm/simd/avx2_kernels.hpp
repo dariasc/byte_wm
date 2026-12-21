@@ -20,16 +20,6 @@
 
 namespace byte_wm::detail::simd {
 
-static BYTE_WM_SIMD_INLINE uint16_t load_u16_le(const uint8_t* p) {
-    uint16_t v;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static BYTE_WM_SIMD_INLINE size_t select_in_word64(uint64_t w, uint32_t r) {
-    return static_cast<size_t>(__builtin_ctzll(_pdep_u64(1ULL << r, w)));
-}
-
 static BYTE_WM_SIMD_INLINE uint32_t hsum_epi8(__m256i acc) {
     __m256i sums = _mm256_sad_epu8(acc, _mm256_setzero_si256());
     return static_cast<uint32_t>(_mm256_extract_epi64(sums, 0) + _mm256_extract_epi64(sums, 1) +
